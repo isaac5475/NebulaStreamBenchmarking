@@ -1,0 +1,80 @@
+name: nebulastream
+
+networks:
+  luftdaten-net:
+    name: luftdaten-net
+
+services:
+  worker:
+    image: nebulastream/worker:tt-tcp-sink
+    container_name: worker
+    hostname: worker
+    networks:
+      - luftdaten-net
+    ports:
+      - "8080:8080"   # gRPC / CLI endpoint
+      - "8090:9090"   # data plane
+    volumes:
+      - ./queries:/catalog      # query/topology YAML files
+      - ./output:/output        # sink output files
+      - ./state:/state          # worker persistent state
+    restart: unless-stopped
+
+  nes-cli:
+    image: nebulastream/nes-cli:tt-tcp-sink
+    container_name: nes-cli
+    hostname: nes-cli
+    networks:
+      - luftdaten-net
+    volumes:
+      - ./queries:/catalog      # same mount so -t /catalog/... paths resolve
+    # keep the container alive so `docker exec nes-cli nes-cli ...` works
+    entrypoint: ["sleep", "infinity"]
+    depends_on:
+      - worker
+
+  datagen:  # This service is defined in infra/datagen_parallel/docker/compose.yaml, but we need to include it here to connect it to the same network as the Flink services.
+    extends:
+      file: ./infra/datagen_parallel/docker/compose.yaml
+      service: datagen
+    ports:
+      - "${SOURCE_PORT:-9090}:9090"
+    volumes:
+      # Mount the datagen-specific config files into /app/config so the
+      # datagen binary sees real files (not host directories).
+      - ./config/datagen/config.yaml:/app/config/config.yaml:ro
+      - ./config/datagen/config.mqtt.yaml:/app/config/config.mqtt.yaml:ro
+      - ./config/datagen/config.kafka.yaml:/app/config/config.kafka.yaml:ro
+      - ./data:/app/data:ro
+    networks:
+      - luftdaten-net
+
+  mosquitto:
+    extends:
+      file: ./infra/datagen_parallel/docker/compose.yaml
+      service: mosquitto
+    networks:
+      - luftdaten-net
+
+  kafka:
+    extends:
+      file: ./infra/datagen_parallel/docker/compose.yaml
+      service: kafka
+    networks:
+      - luftdaten-net
+
+  rtracker:
+    build: ./infra/latency-tracker/
+    container_name: rtracker
+    ports:
+      - "${SINK_PORT}:9000"
+    volumes:
+      - ./latency-logs:/app/latency-logs
+      - ./config/rtracker/rtracker-config.yaml:/app/config.yaml
+    command: ["./config.yaml"]
+    networks:
+      - luftdaten-net
+    restart: unless-stopped
+
+
+

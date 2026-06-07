@@ -1,0 +1,44 @@
+query: |
+  SELECT VALUE * UINT64(2) AS SCALED_VALUE
+  FROM GENERATOR_SOURCE
+  INTO RESULTS
+
+sinks:
+  - name: RESULTS
+    host: worker:8080
+    schema:
+      - name: SCALED_VALUE
+        type: UINT64
+    type: File
+    config:
+      output_format: CSV
+      file_path: /output/results.csv
+      append: false
+    parser_config:
+      quote_strings: false
+
+logical:
+  - name: GENERATOR_SOURCE
+    schema:
+      - name: VALUE
+        type: UINT64
+
+physical:
+  - logical: GENERATOR_SOURCE
+    host: worker:8080
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+    type: Generator
+    source_config:
+      generator_rate_type: FIXED
+      generator_rate_config: emit_rate 25
+      stop_generator_when_sequence_finishes: ALL
+      seed: 5
+      generator_schema: |
+        SEQUENCE UINT64 0 250 1
+
+workers:
+  - host: worker:8080
+    data_address: worker:9090
+    max_operators: 10000

@@ -1,0 +1,90 @@
+query: |
+  SELECT *
+  FROM BME_280_SOURCE
+  INTO RESULTS
+
+sinks:
+  - name: RESULTS
+    host: worker:8080
+    schema:
+      - name: BME_280_SOURCE$sensor_id
+        type: UINT32
+      - name: BME_280_SOURCE$sensor_type
+        type: VARSIZED
+      - name: BME_280_SOURCE$location
+        type: UINT32
+      - name: BME_280_SOURCE$lat
+        type: FLOAT64
+      - name: BME_280_SOURCE$lon
+        type: FLOAT64
+      - name: BME_280_SOURCE$timestamp
+        type: VARSIZED
+      - name: BME_280_SOURCE$pressure
+        type: FLOAT64
+      - name: BME_280_SOURCE$altitude
+        type: VARSIZED
+      - name: BME_280_SOURCE$pressureAtSeaLevel
+        type: VARSIZED
+      - name: BME_280_SOURCE$temperature
+        type: FLOAT64
+      - name: BME_280_SOURCE$humidity
+        type: FLOAT64
+      - name: BME_280_SOURCE$datagenTimestamp
+        type: UINT64
+    type: File
+    config:
+      output_format: CSV
+      file_path: /output/results.csv
+      append: false
+    parser_config:
+      quote_strings: false
+
+logical:
+  - name: BME_280_SOURCE
+    schema:
+      - name: sensor_id
+        type: UINT32
+      - name: sensor_type
+        type: VARSIZED
+      - name: location
+        type: UINT32
+      - name: lat
+        type: FLOAT64
+      - name: lon
+        type: FLOAT64
+      - name: timestamp
+        type: VARSIZED
+      - name: pressure
+        type: FLOAT64
+      - name: altitude
+        type: VARSIZED
+      - name: pressureAtSeaLevel
+        type: VARSIZED
+      - name: temperature
+        type: FLOAT64
+      - name: humidity
+        type: FLOAT64
+      - name: datagenTimestamp
+        type: UINT64
+
+physical:
+  - logical: BME_280_SOURCE
+    host: worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ";|,"
+      tupleDelimiter: "\n"
+    source_config:
+#      type: TCP
+      socket_host: datagen
+      socket_port: 9090
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+
+
+workers:
+  - host: worker:8080
+    data_address: worker:8090
+    max_operators: 10000
