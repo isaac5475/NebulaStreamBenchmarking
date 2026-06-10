@@ -36,12 +36,10 @@ cp .env.example .env
 
 Adjust the values in `.env` if needed for your local setup.
 
-## Build the job jar
-
-From the repository root:
+## Use file from the example
 
 ```bash
-mvn -Dmaven.test.skip=true clean package
+mkdir data && cp data_example/2020-01-01_bme280_sensor_141_datagen_comma_sep_parsed_timestamp.csv data/
 ```
 
 The compose setup expects this jar by default:
@@ -56,6 +54,12 @@ If your build creates a different jar name, update `JOB_JAR` in `docker-compose.
 docker compose up --build
 ```
 
+## Execute the query
+From the repository root:
+
+```bash
+docker exec nes-cli nes-cli -t catalog/DailyTemperatureBME280StreamJobDataGen.yaml start
+```
 The Compose stack starts:
 
 - Flink JobManager and TaskManager
