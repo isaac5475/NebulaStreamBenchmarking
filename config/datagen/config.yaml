@@ -9,7 +9,7 @@ pattern:
 
 data_source:
   type: "csv"
-  file: "data/2020-01-01_bme280_sensor_141_comma.csv"
+  file: "data/2020-01-01_bme280_sensor_141_datagen_comma_sep_parsed_timestamp.csv"
   #type: "image_folder"
   #file: "/app/data/img"
   #encoding: "base64"

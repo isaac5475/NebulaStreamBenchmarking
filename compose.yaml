@@ -63,9 +63,9 @@ services:
     networks:
       - luftdaten-net
 
-  rtracker:
+  rtracker-nebula:
     build: ./infra/latency-tracker/
-    container_name: rtracker
+    container_name: rtracker-nebula
     ports:
       - "${SINK_PORT}:9000"
     volumes:

@@ -1,41 +1,23 @@
 query: |
-  SELECT *
+  SELECT AVG(temperature) as temperature, MIN(datagenTimestamp) AS datagenTimestamp
   FROM BME_280_SOURCE
+  GROUP BY sensor_id
+  WINDOW TUMBLING (timestampParsed, SIZE 1 MINUTE)
   INTO RESULTS
 
 sinks:
   - name: RESULTS
     host: worker:8080
     schema:
-      - name: BME_280_SOURCE$sensor_id
-        type: UINT32
-      - name: BME_280_SOURCE$sensor_type
-        type: VARSIZED
-      - name: BME_280_SOURCE$location
-        type: UINT32
-      - name: BME_280_SOURCE$lat
-        type: FLOAT64
-      - name: BME_280_SOURCE$lon
-        type: FLOAT64
-      - name: BME_280_SOURCE$timestamp
-        type: VARSIZED
-      - name: BME_280_SOURCE$pressure
-        type: FLOAT64
-      - name: BME_280_SOURCE$altitude
-        type: VARSIZED
-      - name: BME_280_SOURCE$pressureAtSeaLevel
-        type: VARSIZED
       - name: BME_280_SOURCE$temperature
-        type: FLOAT64
-      - name: BME_280_SOURCE$humidity
         type: FLOAT64
       - name: BME_280_SOURCE$datagenTimestamp
         type: UINT64
-    type: File
+    type: TCP
     config:
+      socket_host: rtracker-nebula
+      socket_port: 9000
       output_format: CSV
-      file_path: /output/results.csv
-      append: false
     parser_config:
       quote_strings: false
 
@@ -64,6 +46,8 @@ logical:
         type: FLOAT64
       - name: humidity
         type: FLOAT64
+      - name: timestampParsed
+        type: UINT64
       - name: datagenTimestamp
         type: UINT64
 
@@ -73,7 +57,7 @@ physical:
     type: TCP
     parser_config:
       type: CSV
-      fieldDelimiter: ";|,"
+      fieldDelimiter: ","
       tupleDelimiter: "\n"
     source_config:
 #      type: TCP
