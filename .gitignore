@@ -7,3 +7,4 @@ target/
 .env
 data
 ./latency-logs
+/output
