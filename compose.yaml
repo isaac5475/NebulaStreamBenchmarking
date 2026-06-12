@@ -9,6 +9,9 @@ services:
     image: nebulastream/worker:tt-tcp-sink
     container_name: worker
     hostname: worker
+    command: ["--grpc=worker:8080"]
+    tty: true
+    stdin_open: true
     networks:
       - luftdaten-net
     ports:
@@ -28,8 +31,10 @@ services:
       - luftdaten-net
     volumes:
       - ./queries:/catalog      # same mount so -t /catalog/... paths resolve
+      - ./state:/state
     # keep the container alive so `docker exec nes-cli nes-cli ...` works
-    entrypoint: ["sleep", "infinity"]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["tail -f /dev/null"]
     depends_on:
       - worker
 
