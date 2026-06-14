@@ -1,5 +1,5 @@
 query: |
-  SELECT AVG(temperature) as temperature, MIN(datagenTimestamp) AS datagenTimestamp
+  SELECT AVG(temperature) as temperature, MAX(datagenTimestamp) AS datagenTimestamp
   FROM BME_280_SOURCE
   GROUP BY sensor_id
   WINDOW TUMBLING (timestampParsed, SIZE 1 MINUTE)
