@@ -81,7 +81,7 @@ docker compose down
 ```
 
 
-## Generate latency plot
+## Generate data plots
 After stopping the stack, you can generate a latency plot from the logs:
 
 ### Create virtual environment and install dependencies
@@ -90,8 +90,13 @@ After stopping the stack, you can generate a latency plot from the logs:
 python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
 ```
 
-### Run the plotting script
+### Run the plotting scripts
 
+#### Latency plot
 ```bash
 python3 ./latency-plotter.py latency-logs/latency_output.log latency.png
+```
+#### Dataset timeseries for a month page: 
+```bash
+python3 ./timestamp-plotter.py data/2020-01_bme280.csv ./timestamps_plotted
 ```
