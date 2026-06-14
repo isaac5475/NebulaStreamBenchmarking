@@ -107,7 +107,6 @@ def plot(
         first_ts = timestamps[0]
         start_day = datetime(year=first_ts.year, month=first_ts.month, day=first_ts.day)
         next_day = start_day + timedelta(days=1)
-        print("day_ind:", day_ind)
         differences = [(x - first_ts).total_seconds() for x in timestamps]
 
         # Plot as time series with index on X-axis
@@ -125,8 +124,8 @@ def plot(
     plt.xlim(0, day.total_seconds())
     plt.ylim(0, max(day_to_timestamps.keys()) + 1)
     day_range = range(0, 24)
-    plt.xticks(np.arange(24), day_range, rotation=45)
-    plt.xlabel("Time", fontsize=12)
+    plt.xticks(np.arange(0, day.total_seconds(), step=day.total_seconds() / 24), [f"{x}:00" for x in range(24)], rotation=45)
+    plt.xlabel("Daytime", fontsize=12)
     plt.ylabel("Days of the month")
     plt.title(title, fontsize=14)
     plt.grid(True, alpha=0.3)
