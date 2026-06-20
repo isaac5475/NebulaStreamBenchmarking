@@ -11,7 +11,9 @@ Supports two input formats:
 2. Log format with millisecond timestamps:
    237,sensor=141 window=[...] avg=4.280,1780849502772,1780849503009
 """
+from warnings import catch_warnings
 
+import argparse
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -21,19 +23,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-def parse_csv_line(line: str, delimiter: str = ";") -> datetime | None:
+def parse_csv_line(line: str, delimiter: str = ";", ind: int = 5) -> datetime | None:
     """Parse ISO 8601 timestamp from CSV line (semicolon-delimited)."""
     line = line.strip()
     if not line or line.startswith("#"):
         return None
 
     parts = line.split(delimiter)
-    if len(parts) < 6:
+    if len(parts) < ind + 1:
         return None
 
     try:
         # Expect ISO 8601 format at position 5
-        timestamp_str = parts[5]
+        timestamp_str = parts[ind]
         return datetime.fromisoformat(timestamp_str)
     except (ValueError, IndexError):
         return None
@@ -71,9 +73,22 @@ def load(path: str, format_type: str = "auto") -> List[datetime]:
     timestamps = []
 
     with open(path) as f:
+        first_line = f.readline()
+        schema = None
+        if format_type == "csv" or (format_type == "auto" and ";" in first_line):
+            schema = first_line.split(";")
+        else:
+            schema = first_line.split(",")
+
+        index = 5
+        try:
+            index = int(schema.index("timestamp"))
+        except ValueError:
+            pass
+
         for line in f:
             if format_type == "csv" or (format_type == "auto" and ";" in line):
-                result = parse_csv_line(line)
+                result = parse_csv_line(line, ind=index)
             else:
                 result = parse_log_line(line)
 
@@ -82,6 +97,56 @@ def load(path: str, format_type: str = "auto") -> List[datetime]:
 
     return timestamps
 
+def plot_heatmap_days(
+        day_to_timestamps: Dict[int, List[datetime]],
+        interval_seconds: List[List[float]],
+        output_path: str | None = None,
+        title: str = "Periods between timestamps for every day of the month"
+) -> None:
+    """Plot periods between timestamps as a heatmap.
+
+    Args:
+        day_to_timestamps: mapping between days and timestamps,
+        interval_seconds: mapping between days and list of intervals in seconds between timestamps on that day,
+        output_path: Path to save plot (or None to display)
+        title: Plot title
+    """
+    if not day_to_timestamps:
+        print("No timestamps to plot")
+        return
+
+    fig = plt.figure()
+    fig.set_size_inches(12.0, 6.0)
+    if not interval_seconds:
+        print("No timestamps to plot")
+        return
+
+    # Define bucket edges (seconds)
+    bins = [0, .01, .1, 1, 10, 100]
+
+    # Count values in each bucket for each day
+    heatmap = np.zeros((len(interval_seconds), len(bins) - 1), dtype=float)
+
+    for day, values in enumerate(interval_seconds):
+        heatmap[day], _ = np.histogram(values, bins=bins)
+
+    plt.imshow(heatmap, aspect="auto", origin="lower")
+    plt.colorbar(label="Number of observations")
+
+    plt.xticks(
+        range(len(bins) - 1),
+        ["0–10ms", "10–100ms", "100ms–1s", "1-10s", ">10s"]
+    )
+    plt.yticks(range(len(interval_seconds)), range(1, len(interval_seconds) + 1))
+
+    plt.xlabel("Time difference")
+    plt.ylabel("Day of month")
+    plt.title(title)
+    if output_path:
+        plt.savefig(output_path, dpi=150)
+        print(f"✓ Saved to {output_path}")
+    else:
+        plt.show()
 
 def plot(
         day_to_timestamps: Dict[int, List[datetime]],
@@ -168,10 +233,20 @@ def print_stats(timestamps: List[datetime]) -> None:
 
 
 if __name__ == "__main__":
-    # Parse command line arguments
-    log_file = sys.argv[1] if len(sys.argv) > 1 else "data.csv"
-    out_file = sys.argv[2] if len(sys.argv) > 2 else None
 
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description="Process dataset")
+
+    # Required argument
+    parser.add_argument("input", help="Input file")
+    parser.add_argument("output", help="Output file")
+    parser.add_argument("-b", "--bins", help="output file for bins distribution")
+    parser.add_argument("-m", "--month", type=int, default=1, help="Month to parse")
+
+    args = parser.parse_args()
+    log_file = args.input
+    out_file = args.output
+    month = args.month
     # Detect format from file extension
     file_format = "csv" if log_file.endswith(".csv") else "log"
 
@@ -187,5 +262,29 @@ if __name__ == "__main__":
         print("❌ No data parsed — check the file path and format.")
         sys.exit(1)
 
+    timestamp_intervals_seconds = [[] for x in range(31)]
+    for i in range(1, len(timestamp_list)):
+        if timestamp_list[i].month != month:
+            continue
+        timestamp_intervals_seconds[timestamp_list[i].day - 1].append(
+            (timestamp_list[i] - timestamp_list[i - 1]).total_seconds())
+
     print_stats(timestamp_list)
+
+    intervals = [(timestamp_list[i + 1] - timestamp_list[i]).total_seconds()
+                 for i in range(len(timestamp_list) - 1)]
+    if args.bins:
+        print(f"\nInterval distribution:")
+        thresholds = [0.01, 0.1, 1, 10, 100]
+        count = sum(1 for x in intervals if x < thresholds[0])
+        print(f"  < {thresholds[0]}s: {count}")
+
+        for i in range(1, len(thresholds)):
+            lower_bound = thresholds[i - 1]
+            upper_bound = thresholds[i]
+            count = sum(1 for x in intervals if upper_bound > x >= lower_bound)
+            print(f"{lower_bound} <= x < {upper_bound}s: {count}")
+        plot_heatmap_days(timestamp_days, timestamp_intervals_seconds, args.bins)
+        print()
+
     plot(timestamp_days, out_file)

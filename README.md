@@ -87,7 +87,7 @@ After stopping the stack, you can generate a latency plot from the logs:
 ### Create virtual environment and install dependencies
 
 ```bash
-python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+py![timestamps_plotted.png](timestamps_plotted.png)thon3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
 ```
 
 ### Run the plotting scripts
