@@ -6,6 +6,7 @@ target/
 .DS_Store
 .env
 .venv
+venv
 data
 ./latency-logs
 /output
