@@ -1,0 +1,90 @@
+query: |
+  SELECT sensor_id, p1, p2, p2 / p1 as p2p1_ratio, datagenTimestamp 
+  FROM SPS30_SOURCE
+  WHERE p1 > FLOAT64(0.0) AND p2 / p1 > FLOAT64(0.9)
+  INTO RESULTS
+
+sinks:
+  - name: RESULTS
+    host: worker:8080
+    schema:
+      - name: SPS30_SOURCE$sensor_id
+        type: UINT32
+      - name: SPS30_SOURCE$p1
+        type: FLOAT64
+      - name: SPS30_SOURCE$p2
+        type: FLOAT64
+      - name: p2p1_ratio
+        type: FLOAT64
+      - name: SPS30_SOURCE$datagenTimestamp
+        type: UINT64
+
+    type: TCP
+    config:
+      socket_host: rtracker-nebula
+      socket_port: 9000
+      output_format: CSV
+    parser_config:
+      quote_strings: false
+
+logical:
+  - name: SPS30_SOURCE
+    schema:
+      - name: sensor_id
+        type: UINT32
+      - name: sensor_type
+        type: VARSIZED
+      - name: location
+        type: UINT32
+      - name: lat
+        type: FLOAT64
+      - name: lon
+        type: FLOAT64
+      - name: timestamp
+        type: VARSIZED
+      - name: p1
+        type: FLOAT64
+      - name: p4
+        type: FLOAT64
+      - name: p2
+        type: FLOAT64
+      - name: p0
+        type: FLOAT64
+      - name: n10
+        type: FLOAT64
+      - name: n4
+        type: FLOAT64
+      - name: n25
+        type: FLOAT64
+      - name: n1
+        type: FLOAT64
+      - name: n05
+        type: FLOAT64
+      - name: ts
+        type: FLOAT64
+      - name: timestampParsed
+        type: UINT64
+      - name: datagenTimestamp
+        type: UINT64
+
+physical:
+  - logical: SPS30_SOURCE
+    host: worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+#      type: TCP
+      socket_host: datagen-nebula
+      socket_port: 9090
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+
+
+workers:
+  - host: worker:8080
+    data_address: worker:8090
+    max_operators: 10000
