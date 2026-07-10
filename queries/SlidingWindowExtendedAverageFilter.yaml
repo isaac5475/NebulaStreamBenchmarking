@@ -1,11 +1,11 @@
-# Sliding window (1hr, 10min) to find spikes (3 times of window's average) of PM2 levels for SPS30 readings
+# Cross-spectrum anomaly detection (P2+N1+N05+TS) sliding window (1hr, 10min) for SPS30
 
 query: |
-  SELECT AVG(p2) AS avg_p2, MAX(p2) AS max_p2, MAX(datagenTimestamp) AS datagenTimestamp
+  SELECT AVG(p2) AS avg_p2, AVG(n1) AS avg_n1, AVG(n05) AS avg_n05, AVG(ts) AS avg_ts, MAX(datagenTimestamp) AS datagenTimestamp
   FROM SPS30_SOURCE
   GROUP BY sensor_id
   WINDOW SLIDING (timestampParsed, SIZE 1 HOUR, ADVANCE BY 10 MINUTES)
-  HAVING max_p2 > FLOAT64(1.5) * avg_p2
+  HAVING avg_p2 > FLOAT64(18.0) AND avg_n1 > FLOAT64(120.0) AND avg_n05 > FLOAT64(140.0) AND avg_ts < FLOAT64(0.49)
   INTO RESULTS
 
 sinks:
@@ -14,7 +14,11 @@ sinks:
     schema:
       - name: SPS30_SOURCE$avg_p2
         type: FLOAT64
-      - name: SPS30_SOURCE$max_p2
+      - name: SPS30_SOURCE$avg_n1
+        type: FLOAT64
+      - name: SPS30_SOURCE$avg_n05
+        type: FLOAT64
+      - name: SPS30_SOURCE$avg_ts
         type: FLOAT64
       - name: SPS30_SOURCE$datagenTimestamp
         type: UINT64
@@ -76,13 +80,11 @@ physical:
       fieldDelimiter: ","
       tupleDelimiter: "\n"
     source_config:
-#      type: TCP
       socket_host: datagen-nebula
       socket_port: 9090
       socket_buffer_size: 65536
       flush_interval_ms: 100
       connect_timeout_seconds: 60
-
 
 workers:
   - host: worker:8080
