@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nebula-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nebula-worker
+  template:
+    metadata:
+      labels:
+        app: nebula-worker
+    spec:
+      containers:
+        - name: nebula-worker
+          image: nebulastream/worker:tt-tcp-sink
+          args: ["--grpc=0.0.0.0:8080"]
+          tty: true
+          stdin: true
+          ports:
+            - containerPort: 9090
+            - containerPort: 8080
+          volumeMounts:
+            - mountPath: /catalog/
+              name: queries
+            - mountPath: /output
+              name: output
+            - mountPath: /state
+              name: state
+
+      volumes:
+        - name: queries
+          hostPath:
+            path: /home/docker/queries/
+            type: DirectoryOrCreate
+        - name: output
+          hostPath:
+            path: /home/docker/output/
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /home/docker/state/
+            type: DirectoryOrCreate
+
+

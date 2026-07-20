@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-worker
+spec:
+  selector:
+    app: nebula-worker
+  ports:
+    - port: 8080
+      name: cli
+      targetPort: 8080
+      protocol: TCP
+    - port: 8090
+      name: data
+      targetPort: 9090
+      protocol: TCP

@@ -1,107 +1,68 @@
-# Nebula container setup
+## Kubernetes deployment (NebulaStream)
 
-This repository provides a Docker Compose environment for an end-to-end NebulaStream stream processing demo.
+As an alternative to the Docker Compose stack, NebulaStream components can be run
+in a Kubernetes cluster (tested with Minikube). The manifests live under `k8s/`:
 
-It uses two git submodules:
+- `k8s/NebulaWorkerDeployment.yaml` — the NES worker (equivalent to the `worker` service in compose)
+- `k8s/NebulaWorkerService.yaml` — exposes the worker so it's reachable by its DNS name (`worker`) from other pods
+- `k8s/NebulaCLIDeployment.yaml` — the long-running `nes-cli` container (equivalent to the `nes-cli` service in compose), used to submit queries via `kubectl exec`
 
-- `infra/datagen_parallel` for data generation
-- `infra/latency-tracker` for latency tracking
+### Prerequisites
 
-Both submodules are wired into the top-level Compose stack and use the configuration files under `./config`.
+- A running Kubernetes cluster (e.g. `minikube start`)
+- `kubectl` configured against that cluster
+- Query/topology YAML files available under the path referenced by the `queries` volume in `NebulaWorkerDeployment.yaml` and `NebulaCLIDeployment.yaml` (adjust the `hostPath` to your environment before applying)
 
-## End-to-end flow
+### Deploy the Service before the Deployment
 
-1. `datagen` reads `config/datagen/config.yaml`
-2. The generated records are annotated with a timestamp
-3. Flink ingests and processes the stream
-4. The result is written to the latency tracker sink
-5. `rtracker` calculates the latency and writes the output to `./latency-logs`
-
-The relevant config files are:
-
-- `config/datagen/config.yaml`
-- `config/datagen/config.mqtt.yaml`
-- `config/datagen/config.kafka.yaml`
-- `config/rtracker/rtracker-config.yaml`
-
-## Setup
-
-Before starting the stack, create a `.env` file in the repository root.
-
-Use `.env.example` as the starting point:
+The worker binds its gRPC endpoint to its own Service DNS name, so the Service
+must exist first — otherwise the worker pod will crash on startup with a DNS
+resolution error:
 
 ```bash
-cp .env.example .env
+kubectl apply -f k8s/NebulaWorkerService.yaml
+kubectl apply -f k8s/NebulaWorkerDeployment.yaml
+kubectl apply -f k8s/NebulaCLIDeployment.yaml
 ```
 
-Adjust the values in `.env` if needed for your local setup.
-
-## Use file from the example
+### Wait for the pods to be ready
 
 ```bash
-mkdir data && cp data_example/2020-01-01_bme280_sensor_141_datagen_comma_sep_parsed_timestamp.csv data/
+kubectl rollout status deployment/nebula-worker --timeout=60s
+kubectl rollout status deployment/nebula-cli --timeout=60s
+kubectl get pods -l 'app in (nebula-worker,nebula-cli)'
 ```
 
-The compose setup expects this jar by default:
+### Execute the query
 
-- `target/luftdaten-flink-0.1.jar`
-
-If your build creates a different jar name, update `JOB_JAR` in `docker-compose.yml`.
-
-## Start the stack
+Same query-submission pattern as the Compose setup, but through `kubectl exec`
+instead of `docker exec`:
 
 ```bash
-docker compose up --build
+kubectl exec -it deploy/nebula-cli -- nes-cli -d -t /catalog/DailyTemperatureBME280StreamJobDataGen.yaml register -x -i /catalog/DailyTemperatureBME280StreamJobDataGen.yaml
 ```
 
-## Execute the query
-From the repository root:
+*(Adjust the exact `nes-cli` arguments to match your query file, as with the Compose flow.)*
+
+### Check worker logs
 
 ```bash
-docker exec nes-cli nes-cli -t catalog/DailyTemperatureBME280StreamJobDataGen.yaml start
+kubectl logs deploy/nebula-worker -f
 ```
-The Compose stack starts:
 
-- Flink JobManager and TaskManager
-- `datagen` for stream input
-- `rtracker` for latency measurement
-- `job-submitter`, which waits for the services to be ready and submits the job automatically on startup
-
-## Notes on configuration
-
-- The job submitter uses the `.env` values for source and sink host/port settings.
-- `datagen` is exposed on the source port defined in `.env`.
-- `rtracker` listens on the sink port defined in `.env` and writes results to `./latency-logs`.
-- If you switch the data source or broker backend, use the matching file in `config/datagen/`.
-
-## Stop everything
+### Tear down
 
 ```bash
-docker compose down
+kubectl delete -f k8s/NebulaCLIDeployment.yaml
+kubectl delete -f k8s/NebulaWorkerDeployment.yaml
+kubectl delete -f k8s/NebulaWorkerService.yaml
 ```
 
+### Notes
 
-## Generate data plots
-After stopping the stack, you can generate a latency plot from the logs:
-
-### Create virtual environment and install dependencies
-
-```bash
-python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
-```
-
-### Run the plotting scripts
-
-#### Latency plot
-```bash
-python3 ./latency-plotter.py latency-logs/latency_output.log latency.png
-```
-#### Dataset timeseries for a month page: 
-```bash
-python3 ./timestamp-plotter.py data/2020-01_bme280.csv ./timestamps_plotted
-```
-
-### One liner: Deploy the system, start the workload, wait for 60s and generate the plots
-```bash
-docker compose up -d && docker exec nes-cli nes-cli -t catalog/DailyTemperatureBME280StreamJobDataGen.yaml start && sleep 60 && docker compose down && python3 ./latency-plotter.py latency-logs/latency_output.log plots/latency-plot.png 
-```
+- Unlike Docker Compose, where `hostname: worker` lets the container resolve
+  its own name automatically, the Kubernetes worker relies on `--grpc=0.0.0.0:8080`
+  to bind on all interfaces; the `worker` Service is what makes it reachable
+  under that DNS name for *other* pods, not for binding itself.
+- If you re-create the cluster (e.g. `minikube delete`), remember to reapply
+  all three manifests — nothing here persists across cluster recreation.

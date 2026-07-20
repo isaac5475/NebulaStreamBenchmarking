@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nebula-cli
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nebula-cli
+  template:
+    metadata:
+      labels:
+        app: nebula-cli
+    spec:
+      containers:
+        - name: nebula-cli
+          image: nebulastream/nes-cli:tt-tcp-sink
+          command: ["/bin/sh", "-c"]
+          args: ["tail -f /dev/null"]
+          volumeMounts:
+            - mountPath: /catalog/
+              name: queries
+
+            - mountPath: /state
+              name: state
+      volumes:
+        - name: queries
+          hostPath:
+            path: /home/docker/queries/
+            type: DirectoryOrCreate
+
+        - name: state
+          hostPath:
+            path: /home/docker/state/
+            type: DirectoryOrCreate
+
