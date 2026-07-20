@@ -87,7 +87,7 @@ After stopping the stack, you can generate a latency plot from the logs:
 ### Create virtual environment and install dependencies
 
 ```bash
-py![timestamps_plotted.png](timestamps_plotted.png)thon3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
 ```
 
 ### Run the plotting scripts
@@ -99,4 +99,9 @@ python3 ./latency-plotter.py latency-logs/latency_output.log latency.png
 #### Dataset timeseries for a month page: 
 ```bash
 python3 ./timestamp-plotter.py data/2020-01_bme280.csv ./timestamps_plotted
+```
+
+### One liner: Deploy the system, start the workload, wait for 60s and generate the plots
+```bash
+docker compose up -d && docker exec nes-cli nes-cli -t catalog/DailyTemperatureBME280StreamJobDataGen.yaml start && sleep 60 && docker compose down && python3 ./latency-plotter.py latency-logs/latency_output.log plots/latency-plot.png 
 ```
