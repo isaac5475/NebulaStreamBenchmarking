@@ -8,5 +8,7 @@ target/
 .venv
 venv
 data
+state/
 ./latency-logs
 /output
+__pycache__/

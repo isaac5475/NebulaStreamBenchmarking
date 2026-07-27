@@ -7,7 +7,7 @@ query: |
 
 sinks:
   - name: RESULTS
-    host: worker:8080
+    host: nebula-worker:8080
     schema:
       - name: BME_280_SOURCE$temperature
         type: FLOAT64
@@ -53,7 +53,7 @@ logical:
 
 physical:
   - logical: BME_280_SOURCE
-    host: worker:8080
+    host: nebula-worker:8080
     type: TCP
     parser_config:
       type: CSV
@@ -69,6 +69,6 @@ physical:
 
 
 workers:
-  - host: worker:8080
-    data_address: worker:8090
+  - host: nebula-worker:8080
+    data_address: nebula-worker:8090
     max_operators: 10000

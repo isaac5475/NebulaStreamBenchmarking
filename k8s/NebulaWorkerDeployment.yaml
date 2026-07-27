@@ -18,6 +18,13 @@ spec:
           args: ["--grpc=0.0.0.0:8080"]
           tty: true
           stdin: true
+          resources:
+            requests:
+              memory: "4096Mi"
+              cpu: "4"
+            limits:
+              memory: "4096Mi"
+              cpu: "4"
           ports:
             - containerPort: 9090
             - containerPort: 8080

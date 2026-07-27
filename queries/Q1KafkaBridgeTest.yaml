@@ -1,0 +1,182 @@
+# Bridge smoke test: reads through the Kafka bridge (k8s/KafkaTcpBridge.yaml) instead of
+# straight from datagen, applies queries/Q1AQIHazardLevelStatelessFilterSPS30.yaml's AQI hazard
+# filter, and writes to a file sink (the original TCP sink to rtracker-nebula doesn't exist in k8s)
+# so the result can be inspected directly.
+
+query: |
+  SELECT sensor_id, p1, p2, datagenTimestamp
+   FROM SPS30_SOURCE
+   WHERE FLOOR(p1) >= FLOAT64(55) OR FLOOR(p2 * FLOAT64(10)) / FLOAT64(10) >= FLOAT64(12.1)
+  INTO RESULTS
+
+sinks:
+  - name: RESULTS
+    host: nebula-worker:8080
+    schema:
+      - name: SPS30_SOURCE$sensor_id
+        type: UINT32
+      - name: SPS30_SOURCE$p1
+        type: FLOAT64
+      - name: SPS30_SOURCE$p2
+        type: FLOAT64
+      - name: SPS30_SOURCE$datagenTimestamp
+        type: UINT64
+
+    type: File
+    config:
+      output_format: CSV
+      file_path: /output/q1_kafka_bridge_test.csv
+      append: false
+    parser_config:
+      quote_strings: false
+
+logical:
+  - name: SPS30_SOURCE
+    schema:
+      - name: sensor_id
+        type: UINT32
+      - name: sensor_type
+        type: VARSIZED
+      - name: location
+        type: UINT32
+      - name: lat
+        type: FLOAT64
+      - name: lon
+        type: FLOAT64
+      - name: timestamp
+        type: VARSIZED
+      - name: p1
+        type: FLOAT64
+      - name: p4
+        type: FLOAT64
+      - name: p2
+        type: FLOAT64
+      - name: p0
+        type: FLOAT64
+      - name: n10
+        type: FLOAT64
+      - name: n4
+        type: FLOAT64
+      - name: n25
+        type: FLOAT64
+      - name: n1
+        type: FLOAT64
+      - name: n05
+        type: FLOAT64
+      - name: ts
+        type: FLOAT64
+      - name: timestampParsed
+        type: UINT64
+      - name: datagenTimestamp
+        type: UINT64
+
+physical:
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-0.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-1.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-2.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-3.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-4.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-5.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-6.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-7.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+
+workers:
+  - host: nebula-worker:8080
+    data_address: nebula-worker:8090
+    max_operators: 10000

@@ -10,7 +10,7 @@ query: |
 
 sinks:
   - name: RESULTS
-    host: worker:8080
+    host: nebula-worker:8080
     schema:
       - name: SPS30_SOURCE$avg_p2
         type: FLOAT64
@@ -73,20 +73,20 @@ logical:
 
 physical:
   - logical: SPS30_SOURCE
-    host: worker:8080
+    host: nebula-worker:8080
     type: TCP
     parser_config:
       type: CSV
       fieldDelimiter: ","
       tupleDelimiter: "\n"
     source_config:
-      socket_host: datagen-nebula
+      socket_host: datagen
       socket_port: 9090
       socket_buffer_size: 65536
       flush_interval_ms: 100
       connect_timeout_seconds: 60
 
 workers:
-  - host: worker:8080
-    data_address: worker:8090
+  - host: nebula-worker:8080
+    data_address: nebula-worker:8090
     max_operators: 10000
