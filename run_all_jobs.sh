@@ -46,7 +46,9 @@ for arg in "$@"; do
 done
 
 if [ -n "$RUN_LABEL" ]; then
-    RESULTS_ROOT="benchmark_results_${RUN_LABEL}"
+    # Tolerate a label that already includes the prefix (e.g. copied from an
+    # existing benchmark_results_* directory name) instead of doubling it up.
+    RESULTS_ROOT="benchmark_results_${RUN_LABEL#benchmark_results_}"
 else
     RESULTS_ROOT="benchmark_results_$(date +%Y%m%d_%H%M%S)"
 fi

@@ -164,12 +164,34 @@ fi
 kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
 
 echo "Deploying rtracker-nebula..."
+# Restarted every iteration, deliberately -- rtracker opens its
+# spool_file/latency_output_file fresh on startup, so restarting is what
+# keeps each query's collected latency_output.log isolated to that query
+# instead of accumulating every query's data in one continuous file across
+# the whole 5-query series.
 kubectl delete configmap/rtracker-config --ignore-not-found
 kubectl apply -f k8s/RtrackerNebulaConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
 kubectl apply -f k8s/RtrackerNebulaService.yaml
 kubectl rollout restart deployment/rtracker-nebula
 kubectl rollout status deployment/rtracker-nebula
+
+# kubectl rollout status only confirms pod readiness, not that
+# kube-proxy/iptables have finished wiring the Service's endpoint to the new
+# pod. Without this, a query submitted right after this restart can hit
+# "Connection refused" opening its sink -- observed for real on Q5, where
+# --skip-rollout also skipped the long Kafka-bridge restart that otherwise
+# happened to leave enough buffer time for the endpoint to become routable.
+echo "Waiting for rtracker-nebula Service endpoint..."
+RTRACKER_EP=""
+for _ in $(seq 1 30); do
+    RTRACKER_EP=$(kubectl get endpoints rtracker-nebula -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null)
+    [ -n "$RTRACKER_EP" ] && break
+    sleep 1
+done
+if [ -z "$RTRACKER_EP" ]; then
+    echo "WARNING: rtracker-nebula has no ready Service endpoint after 30s -- query sink connection may fail."
+fi
 
 if [ "$SKIP_ROLLOUT" = true ]; then
     echo "Skipping Kafka topic reset / bridge rollout restart (--skip-rollout)."
