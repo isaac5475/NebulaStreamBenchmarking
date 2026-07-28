@@ -1,0 +1,214 @@
+#!/bin/bash
+# run.sh
+#
+# Single-query NES (NebulaStream) benchmark orchestrator. Modeled on
+# luftdaten-flink/run.sh -- sets up Minikube + Kafka + the nebula
+# worker/cli/bridge/rtracker stack, submits one query, runs it for
+# SLEEP_SECONDS while logging Kafka lag, worker pod events, and resource
+# usage, then collects latency results and stops the query.
+#
+# Usage:
+#   ./run.sh <query-file> [--skip-build|-s]
+#
+# <query-file> is a filename under queries/ (e.g.
+# Q1AQIHazardLevelStatelessFilterSPS30.yaml), mounted into both the
+# nebula-worker and nebula-cli containers at /catalog/<query-file>.
+#
+# Prerequisite (not automated by this script, same as luftdaten-flink/run.sh):
+# the SPS30 dataset (data/sps30_2021_parsed_timestamp_comma_separated_clean.csv)
+# must already exist under /home/docker/dataset/ inside the Minikube node --
+# see the commented-out sync block in luftdaten-flink/run.sh for the manual
+# steps used to place it there.
+set -e
+
+# See luftdaten-flink/run.sh for the reasoning behind using flock instead of
+# a PID file (stale PID reuse on long-uptime hosts). Distinct lockfile path
+# from flink's so the two projects' run.sh scripts don't block each other.
+LOCKFILE="/tmp/nes-run.lock"
+exec 200>"$LOCKFILE"
+if ! flock -n 200; then
+    echo "ERROR: another instance of run.sh is already running."
+    echo "Check for it with: ps aux | grep run.sh"
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/utils/progress_bar.sh"
+source "$SCRIPT_DIR/utils/timeline_logging.sh"
+source "$SCRIPT_DIR/utils/resource_logging.sh"
+
+SKIP_BUILD=false
+QUERY_FILE=""
+for arg in "$@"; do
+    case "$arg" in
+        --skip-build|-s)
+            SKIP_BUILD=true
+            ;;
+        *)
+            QUERY_FILE="$arg"
+            ;;
+    esac
+done
+
+if [ -z "$QUERY_FILE" ]; then
+    echo "ERROR: usage: ./run.sh <query-file> [--skip-build|-s]"
+    exit 1
+fi
+
+if [ ! -f "$SCRIPT_DIR/queries/$QUERY_FILE" ]; then
+    echo "ERROR: queries/$QUERY_FILE not found."
+    exit 1
+fi
+
+source ./.env
+echo "Query: $QUERY_FILE"
+echo "Sleep: $SLEEP_SECONDS"
+
+# Config used by utils/timeline_logging.sh
+KAFKA_TOPIC="bid"
+KAFKA_BROKER_POD="my-cluster-dual-role-0"
+KAFKA_NAMESPACE="kafka"
+KAFKA_POLL_INTERVAL=2
+KAFKA_EXEC_TIMEOUT=3
+WORKER_POD_LABEL="app=nebula-worker"
+
+echo "Checking Minikube status..."
+if minikube status >/dev/null 2>&1; then
+    echo "Minikube already running."
+else
+    echo "Starting Minikube"
+    minikube start --driver=docker --cpus=12 --memory=12g
+fi
+
+echo "Checking metrics-server (required for resource usage logging)..."
+if ! minikube addons list 2>/dev/null | grep -q "metrics-server.*enabled"; then
+    echo "Enabling metrics-server..."
+    minikube addons enable metrics-server
+    echo "Waiting a moment for metrics-server to start reporting..."
+    sleep 15
+fi
+
+echo "Checking Kafka (Strimzi)..."
+kubectl get namespace kafka >/dev/null 2>&1 || kubectl create namespace kafka
+
+if ! kubectl get crd kafkas.kafka.strimzi.io >/dev/null 2>&1; then
+    echo "Installing Strimzi operator..."
+    kubectl apply --server-side -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
+    kubectl wait --for=condition=Available --timeout=300s -n kafka deploy/strimzi-cluster-operator
+    rm -rf ~/.kube/cache/discovery/
+else
+    echo "Strimzi CRDs already installed."
+    kubectl wait --for=condition=Available --timeout=120s -n kafka deploy/strimzi-cluster-operator 2>/dev/null || true
+fi
+
+kubectl apply -f k8s/KafkaCluster.yaml
+echo "Waiting for Kafka cluster to be ready..."
+kubectl wait kafka/my-cluster --for=condition=Ready --timeout=600s -n kafka
+kubectl apply -f k8s/KafkaTopic.yaml
+
+echo "Checking nebula-worker / nebula-cli..."
+if ! kubectl get deployment nebula-worker >/dev/null 2>&1; then
+    # Service must exist before the Deployment or the worker crashes on a
+    # DNS lookup of its own name (see README.md's Notes section).
+    kubectl apply -f k8s/NebulaWorkerService.yaml
+    kubectl apply -f k8s/NebulaWorkerDeployment.yaml
+    kubectl apply -f k8s/NebulaCLIDeployment.yaml
+    kubectl rollout status deployment/nebula-worker --timeout=120s
+    kubectl rollout status deployment/nebula-cli --timeout=60s
+else
+    echo "nebula-worker/nebula-cli already running."
+    if [ "${RESTART_WORKER_BETWEEN_QUERIES:-false}" = "true" ]; then
+        echo "RESTART_WORKER_BETWEEN_QUERIES=true -- restarting nebula-worker..."
+        kubectl rollout restart deployment/nebula-worker
+        kubectl rollout status deployment/nebula-worker --timeout=120s
+    fi
+fi
+
+echo "Checking kafka-tcp-bridge..."
+if ! kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
+    kubectl apply -f k8s/KafkaTcpBridgeService.yaml
+    kubectl apply -f k8s/KafkaTcpBridge.yaml
+fi
+kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
+
+if [ "$SKIP_BUILD" = true ]; then
+    echo "Skipping image build/load (--skip-build)."
+else
+    echo "Building images"
+    (cd infra/latency-tracker && DOCKER_BUILDKIT=0 docker build -t nebula-rtracker:local .)
+    (cd infra/datagen_parallel && DOCKER_BUILDKIT=0 docker build -t nebula-datagen:local -f docker/Dockerfile .)
+    (cd bridge && DOCKER_BUILDKIT=0 docker build -t kafka-tcp-bridge:local .)
+    minikube image load nebula-rtracker:local
+    minikube image load nebula-datagen:local
+    minikube image load kafka-tcp-bridge:local
+fi
+
+echo "Deploying rtracker-nebula..."
+kubectl delete configmap/rtracker-config --ignore-not-found
+kubectl apply -f k8s/RtrackerNebulaConfig.yaml
+kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
+kubectl apply -f k8s/RtrackerNebulaService.yaml
+kubectl rollout restart deployment/rtracker-nebula
+kubectl rollout status deployment/rtracker-nebula
+
+echo "Restarting Kafka topic to clear the state of the queues..."
+kubectl delete kafkatopic "$KAFKA_TOPIC" -n kafka --ignore-not-found
+kubectl apply -f k8s/KafkaTopic.yaml
+kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=60s
+
+# The bridge's consumer.assign() runs exactly once at process startup and
+# doesn't recover from the topic/partition disappearing and reappearing
+# underneath it -- restart the StatefulSet so each replica re-subscribes
+# against the freshly recreated topic.
+echo "Restarting kafka-tcp-bridge against the fresh topic..."
+kubectl rollout restart statefulset/kafka-tcp-bridge -n kafka
+kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
+
+echo "Submitting query..."
+RAW_OUT=$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" start)
+echo "$RAW_OUT"
+QUERY_ID=$(echo "$RAW_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["query_id"])' 2>/dev/null || true)
+if [ -z "$QUERY_ID" ]; then
+    QUERY_ID=$(echo "$RAW_OUT" | grep -oP '"query_id"\s*:\s*"\K[^"]+' || true)
+fi
+if [ -z "$QUERY_ID" ]; then
+    echo "ERROR: could not parse query_id from nes-cli output above."
+    exit 1
+fi
+echo "Query id: $QUERY_ID"
+
+# No REST/CRD status to poll here (unlike Flink's FlinkDeployment) -- nes-cli
+# start is documented as synchronous from the CLI's point of view (it exits
+# once the worker has accepted the query, which then keeps running). Give it
+# a short fixed grace period before starting datagen.
+sleep 5
+
+# Started now, before datagen, so the timeline captures the baseline (lag=0)
+# period as well as the burst.
+start_timeline_logging
+start_resource_logging
+
+echo "Starting datagen job..."
+kubectl delete job datagen-run --ignore-not-found
+kubectl apply -f k8s/NebulaDatagenJob.yaml
+
+echo "Benchmark started."
+progress_bar "$SLEEP_SECONDS"
+
+stop_timeline_logging
+stop_resource_logging
+
+echo "Collecting results..."
+RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
+kubectl cp "$RTRACKER_POD":/app/latency-logs/. ./latency-logs/
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
+python3 ./latency-plotter.py --summary \
+    latency-logs/latency_output.log \
+    -o "plots/latency_plot_${TIMESTAMP}.png"
+
+echo "Stopping query..."
+kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" || true
+kubectl delete job datagen-run --ignore-not-found
+
+echo "Done."

@@ -75,13 +75,102 @@ physical:
       fieldDelimiter: ","
       tupleDelimiter: "\n"
     source_config:
-#      type: TCP
-      socket_host: datagen
-      socket_port: 9090
+      socket_host: kafka-tcp-bridge-0.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
       socket_buffer_size: 65536
       flush_interval_ms: 100
       connect_timeout_seconds: 60
-
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-1.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-2.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-3.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-4.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-5.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-6.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
+  - logical: SPS30_SOURCE
+    host: nebula-worker:8080
+    type: TCP
+    parser_config:
+      type: CSV
+      fieldDelimiter: ","
+      tupleDelimiter: "\n"
+    source_config:
+      socket_host: kafka-tcp-bridge-7.kafka-tcp-bridge.kafka.svc.cluster.local
+      socket_port: 9100
+      socket_buffer_size: 65536
+      flush_interval_ms: 100
+      connect_timeout_seconds: 60
 
 workers:
   - host: nebula-worker:8080

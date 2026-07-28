@@ -1,0 +1,52 @@
+# Adapted from luftdaten-flink/k8s/DatagenConfig.yaml's config.kafka.yaml key.
+# NS's own config/datagen/config.kafka.yaml (used by compose) points at a
+# different dataset (data/smart_water/data.csv) that doesn't match the SPS30
+# schema Q1-Q5 expect -- this ConfigMap uses the real SPS30 dataset instead,
+# so nebula benchmark runs are comparable to flink's runs of the same queries.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datagen-config
+  namespace: default
+data:
+  config.kafka.yaml: |
+    data_rate: 15132506   ## 1/2 size of dataset for 2021/22
+    period: 300000  ## 1/2 of duration (5 mins)
+    chunk_size: 1900000
+
+    pattern:
+        - type: burst
+        - fraction: 0.7
+        - distribution: 0.3
+
+    data_source:
+      type: "csv"
+      file: "data/sps30_2021_parsed_timestamp_comma_separated_clean.csv"
+
+    duration: 600 ##  10 mins
+    host: "0.0.0.0"
+    ports:
+      - 9090
+
+    mqtt:
+      enabled: false
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+    kafka:
+      enabled: true
+      brokers: "my-cluster-kafka-bootstrap.kafka.svc:9092"
+      topic: "bid"
+      properties:
+        compression.type: "lz4"
+        linger.ms: "5"
+        batch.size: "1048576"
+        acks: "1"
+        queue.buffering.max.messages: "5000000"
+        queue.buffering.max.kbytes: "2097152"
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true

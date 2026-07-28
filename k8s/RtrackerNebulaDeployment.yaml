@@ -1,0 +1,38 @@
+# Adapted from luftdaten-flink/k8s/RTrackerDeployment.yaml. Named
+# rtracker-nebula (not rtracker) to match SINK_HOST in .env.example and the
+# TCP sink host already hardcoded in every Q1-Q5 query YAML.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rtracker-nebula
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rtracker-nebula
+  template:
+    metadata:
+      labels:
+        app: rtracker-nebula
+    spec:
+      containers:
+        - name: rtracker-nebula
+          image: nebula-rtracker:local
+          ports:
+            - containerPort: 9000
+          volumeMounts:
+            - mountPath: /app/config.yaml
+              subPath: rtracker-config.yaml
+              name: config
+
+            - mountPath: /app/latency-logs
+              name: data
+      volumes:
+        - name: config
+          configMap:
+            name: rtracker-config
+
+        - name: data
+          hostPath:
+            path: /home/murat/BA/NS/latency-logs
+            type: DirectoryOrCreate

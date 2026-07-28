@@ -12,3 +12,6 @@ state/
 ./latency-logs
 /output
 __pycache__/
+benchmark_results*/
+benchmark_timeline/
+plots/

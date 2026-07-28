@@ -1,0 +1,12 @@
+# Adapted from luftdaten-flink/k8s/RTrackerService.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rtracker-nebula
+spec:
+  selector:
+      app: rtracker-nebula
+  ports:
+    - port: 9000
+      targetPort: 9000
+      protocol: TCP
