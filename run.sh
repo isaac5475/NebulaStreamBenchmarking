@@ -145,7 +145,7 @@ if ! kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
     kubectl apply -f k8s/KafkaTcpBridgeService.yaml
     kubectl apply -f k8s/KafkaTcpBridge.yaml
 fi
-kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
+kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
 
 echo "Deploying rtracker-nebula..."
 kubectl delete configmap/rtracker-config --ignore-not-found
@@ -166,7 +166,7 @@ kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=
 # against the freshly recreated topic.
 echo "Restarting kafka-tcp-bridge against the fresh topic..."
 kubectl rollout restart statefulset/kafka-tcp-bridge -n kafka
-kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
+kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
 
 echo "Submitting query..."
 RAW_OUT=$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" start)
