@@ -88,10 +88,17 @@ for entry in "${QUERIES[@]}"; do
     # between query iterations, only which YAML gets submitted changes. If
     # --skip-build/-s was passed to run_all_jobs.sh itself, skip it even for
     # the first query too.
+    #
+    # Likewise, only reset the Kafka topic + restart the bridge StatefulSet
+    # on the first query -- that reset takes ~6-8 minutes (8 replicas cycle
+    # sequentially) and is skipped on later iterations to keep the series
+    # moving, trading cross-query topic isolation for iteration speed.
     if [ "$FIRST_JOB" = true ] && [ "$SKIP_BUILD" = false ]; then
         "$SCRIPT_DIR/run.sh" "$QUERY_FILE"
-    else
+    elif [ "$FIRST_JOB" = true ]; then
         "$SCRIPT_DIR/run.sh" "$QUERY_FILE" --skip-build
+    else
+        "$SCRIPT_DIR/run.sh" "$QUERY_FILE" --skip-build --skip-rollout
     fi
     FIRST_JOB=false
 

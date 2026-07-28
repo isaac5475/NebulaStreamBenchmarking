@@ -8,7 +8,7 @@
 # usage, then collects latency results and stops the query.
 #
 # Usage:
-#   ./run.sh <query-file> [--skip-build|-s]
+#   ./run.sh <query-file> [--skip-build|-s] [--skip-rollout|-r]
 #
 # <query-file> is a filename under queries/ (e.g.
 # Q1AQIHazardLevelStatelessFilterSPS30.yaml), mounted into both the
@@ -38,11 +38,15 @@ source "$SCRIPT_DIR/utils/timeline_logging.sh"
 source "$SCRIPT_DIR/utils/resource_logging.sh"
 
 SKIP_BUILD=false
+SKIP_ROLLOUT=false
 QUERY_FILE=""
 for arg in "$@"; do
     case "$arg" in
         --skip-build|-s)
             SKIP_BUILD=true
+            ;;
+        --skip-rollout|-r)
+            SKIP_ROLLOUT=true
             ;;
         *)
             QUERY_FILE="$arg"
@@ -51,7 +55,7 @@ for arg in "$@"; do
 done
 
 if [ -z "$QUERY_FILE" ]; then
-    echo "ERROR: usage: ./run.sh <query-file> [--skip-build|-s]"
+    echo "ERROR: usage: ./run.sh <query-file> [--skip-build|-s] [--skip-rollout|-r]"
     exit 1
 fi
 
@@ -167,25 +171,37 @@ kubectl apply -f k8s/RtrackerNebulaService.yaml
 kubectl rollout restart deployment/rtracker-nebula
 kubectl rollout status deployment/rtracker-nebula
 
-echo "Restarting Kafka topic to clear the state of the queues..."
-kubectl delete kafkatopic "$KAFKA_TOPIC" -n kafka --ignore-not-found
-kubectl apply -f k8s/KafkaTopic.yaml
-kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=60s
+if [ "$SKIP_ROLLOUT" = true ]; then
+    echo "Skipping Kafka topic reset / bridge rollout restart (--skip-rollout)."
+else
+    echo "Restarting Kafka topic to clear the state of the queues..."
+    kubectl delete kafkatopic "$KAFKA_TOPIC" -n kafka --ignore-not-found
+    kubectl apply -f k8s/KafkaTopic.yaml
+    kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=60s
 
-# The bridge's consumer.assign() runs exactly once at process startup and
-# doesn't recover from the topic/partition disappearing and reappearing
-# underneath it -- restart the StatefulSet so each replica re-subscribes
-# against the freshly recreated topic.
-echo "Restarting kafka-tcp-bridge against the fresh topic..."
-kubectl rollout restart statefulset/kafka-tcp-bridge -n kafka
-kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
+    # The bridge's consumer.assign() runs exactly once at process startup and
+    # doesn't recover from the topic/partition disappearing and reappearing
+    # underneath it -- restart the StatefulSet so each replica re-subscribes
+    # against the freshly recreated topic. This is the slow step (each of the
+    # 8 replicas cycles sequentially, ~6-8 minutes total) -- --skip-rollout
+    # trades cross-run topic isolation for iteration speed.
+    echo "Restarting kafka-tcp-bridge against the fresh topic..."
+    kubectl rollout restart statefulset/kafka-tcp-bridge -n kafka
+    kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
+fi
 
 echo "Submitting query..."
 RAW_OUT=$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" start)
 echo "$RAW_OUT"
+# Docs show `{"query_id": "..."}` but the actual tt-tcp-sink build just prints
+# the bare id on its own line -- try JSON first (in case some build really
+# does emit it), then fall back to the last non-empty line of output.
 QUERY_ID=$(echo "$RAW_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["query_id"])' 2>/dev/null || true)
 if [ -z "$QUERY_ID" ]; then
     QUERY_ID=$(echo "$RAW_OUT" | grep -oP '"query_id"\s*:\s*"\K[^"]+' || true)
+fi
+if [ -z "$QUERY_ID" ]; then
+    QUERY_ID=$(echo "$RAW_OUT" | awk 'NF{line=$0} END{print line}')
 fi
 if [ -z "$QUERY_ID" ]; then
     echo "ERROR: could not parse query_id from nes-cli output above."
