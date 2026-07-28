@@ -231,13 +231,22 @@ stop_timeline_logging
 stop_resource_logging
 
 echo "Collecting results..."
+# A results-collection hiccup on one query shouldn't take down the rest of a
+# 5-query run_all_jobs.sh series -- none of this block is allowed to trip
+# set -e and abort the run outright, only warn and move on to teardown.
 RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
-kubectl cp "$RTRACKER_POD":/app/latency-logs/. ./latency-logs/
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
-python3 ./latency-plotter.py --summary \
-    latency-logs/latency_output.log \
-    -o "plots/latency_plot_${TIMESTAMP}.png"
+if ! kubectl cp "$RTRACKER_POD":/app/latency-logs/. ./latency-logs/; then
+    echo "WARNING: kubectl cp of latency logs failed -- skipping plot generation for this run."
+else
+    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+    if python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt; then
+        python3 ./latency-plotter.py --summary \
+            latency-logs/latency_output.log \
+            -o "plots/latency_plot_${TIMESTAMP}.png" || echo "WARNING: latency-plotter.py failed -- continuing without a plot for this run."
+    else
+        echo "WARNING: could not set up the plotting venv -- continuing without a plot for this run."
+    fi
+fi
 
 echo "Stopping query..."
 kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" || true
