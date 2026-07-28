@@ -80,6 +80,18 @@ else
     minikube start --driver=docker --cpus=12 --memory=12g
 fi
 
+echo "Syncing queries/ onto the Minikube node..."
+# NebulaWorkerDeployment.yaml / NebulaCLIDeployment.yaml mount /home/docker/{queries,output,state}/
+# as hostPaths -- paths on the Minikube node's own filesystem (a separate
+# container under --driver=docker), not this repo checkout. Nothing copies
+# queries/*.yaml there on its own, so nes-cli would otherwise fail with
+# "Topology file specified with -t does not exist". Re-synced every run so
+# query edits are always picked up.
+minikube ssh -- "sudo mkdir -p /home/docker/queries /home/docker/output /home/docker/state && sudo chmod -R 0777 /home/docker/queries /home/docker/output /home/docker/state"
+for f in "$SCRIPT_DIR"/queries/*.yaml; do
+    minikube cp "$f" "/home/docker/queries/$(basename "$f")"
+done
+
 echo "Checking metrics-server (required for resource usage logging)..."
 if ! minikube addons list 2>/dev/null | grep -q "metrics-server.*enabled"; then
     echo "Enabling metrics-server..."
