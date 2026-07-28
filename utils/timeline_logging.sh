@@ -49,6 +49,13 @@ start_timeline_logging() {
         # startup) would silently kill this entire loop before it ever
         # writes a row.
         set +e
+        # This subshell inherits run.sh's flock fd (200) by default. If
+        # run.sh is ever killed before reaching stop_timeline_logging (e.g.
+        # Ctrl+C, dropped SSH session), this loop would otherwise become an
+        # orphan that keeps the lock held forever, even though no process
+        # named run.sh is left running -- close it immediately so that can't
+        # happen.
+        exec 200>&- 2>/dev/null
         while true; do
             TS=$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')
 
@@ -97,13 +104,14 @@ start_timeline_logging() {
         # cmd1 (kubectl get events --watch) would keep running as an untracked
         # orphan even after cmd2 is killed. Process substitution lets us capture
         # both PIDs explicitly so both can be terminated on stop.
-        exec 3< <(kubectl get events --watch \
+        exec 3< <(exec 200>&- 2>/dev/null; kubectl get events --watch \
             --field-selector involvedObject.name="${WORKER_POD}",involvedObject.kind=Pod \
             -o custom-columns=TIME:.lastTimestamp,REASON:.reason,MESSAGE:.message --no-headers)
         KUBECTL_EVENTS_PID=$!
 
         (
             set +e
+            exec 200>&- 2>/dev/null
             while read -r line <&3; do
                 TS=$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')
                 ESCAPED_LINE=$(echo "$line" | sed 's/"/""/g')

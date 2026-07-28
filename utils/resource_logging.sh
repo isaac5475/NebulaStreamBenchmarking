@@ -37,6 +37,11 @@ start_resource_logging() {
 
     (
         set +e
+        # See utils/timeline_logging.sh for why this loop must not inherit
+        # run.sh's flock fd (200) -- otherwise it can outlive run.sh itself
+        # and hold the lock forever if run.sh is killed before reaching
+        # stop_resource_logging.
+        exec 200>&- 2>/dev/null
         while true; do
             TS=$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')
 
