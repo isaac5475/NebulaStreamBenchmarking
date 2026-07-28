@@ -124,16 +124,13 @@ else
     fi
 fi
 
-echo "Checking kafka-tcp-bridge..."
-if ! kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
-    kubectl apply -f k8s/KafkaTcpBridgeService.yaml
-    kubectl apply -f k8s/KafkaTcpBridge.yaml
-fi
-kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
-
 if [ "$SKIP_BUILD" = true ]; then
     echo "Skipping image build/load (--skip-build)."
 else
+    # Must happen before kafka-tcp-bridge is deployed below -- on a fresh
+    # cluster its StatefulSet has nothing to pull otherwise, and the
+    # rollout-status wait times out (kafka-tcp-bridge:local is a local-only
+    # tag, never in any registry).
     echo "Building images"
     (cd infra/latency-tracker && DOCKER_BUILDKIT=0 docker build -t nebula-rtracker:local .)
     (cd infra/datagen_parallel && DOCKER_BUILDKIT=0 docker build -t nebula-datagen:local -f docker/Dockerfile .)
@@ -142,6 +139,13 @@ else
     minikube image load nebula-datagen:local
     minikube image load kafka-tcp-bridge:local
 fi
+
+echo "Checking kafka-tcp-bridge..."
+if ! kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
+    kubectl apply -f k8s/KafkaTcpBridgeService.yaml
+    kubectl apply -f k8s/KafkaTcpBridge.yaml
+fi
+kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=120s
 
 echo "Deploying rtracker-nebula..."
 kubectl delete configmap/rtracker-config --ignore-not-found
