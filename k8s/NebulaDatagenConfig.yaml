@@ -1,10 +1,11 @@
 # k8s/NebulaDatagenConfig.yaml
 #
 # The config.kafka.yaml key below is kept IDENTICAL to
-# luftdaten-flink/k8s/DatagenConfig.yaml. Both systems are driven by the same
-# generator binary (infra/datagen_parallel, same submodule commit), so any
-# difference here makes the Flink-vs-NebulaStream comparison meaningless.
-# Change the two files together or not at all.
+# luftdaten-flink/k8s/DatagenConfig.yaml, EXCEPT kafka.topic (see below).
+# Both systems are driven by the same generator binary
+# (infra/datagen_parallel, same submodule commit), so any OTHER difference
+# here makes the Flink-vs-NebulaStream comparison meaningless. Change every
+# other field in the two files together or not at all.
 #
 # Only the config.kafka.yaml key is carried over; the flink ConfigMap also
 # holds config.mqtt.yaml and config.yaml, which neither Job mounts.
@@ -22,7 +23,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: datagen-config
+  name: nebula-datagen-config
   namespace: default
 data:
   config.kafka.yaml: |
@@ -53,7 +54,14 @@ data:
     kafka:
       enabled: true
       brokers: "my-cluster-kafka-bootstrap.kafka.svc:9092"
-      topic: "bid"
+      # Deliberately NOT "bid": luftdaten-flink's own DatagenConfig.yaml
+      # publishes to that exact topic name too, and running both harnesses
+      # around the same time caused one side's topic delete+recreate to race
+      # the other's, and both sides' producers to write into (and consumers to
+      # read from) a topic neither of them actually owned. Topic name has no
+      # effect on the generated schedule/pattern, so this does not affect
+      # comparability -- see the file-level note above.
+      topic: "bid-nebula"
       properties:
         compression.type: "lz4"
         linger.ms: "5"

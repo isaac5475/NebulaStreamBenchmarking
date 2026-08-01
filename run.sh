@@ -93,7 +93,10 @@ fi
 export BENCHMARK_TIMELINE_DIR
 
 # Config used by utils/timeline_logging.sh
-KAFKA_TOPIC="bid"
+# "bid-nebula", not "bid": luftdaten-flink uses "bid" for the same purpose in
+# the same cluster, and running both harnesses around the same time raced
+# each other's topic delete+recreate. See k8s/KafkaTopic.yaml.
+KAFKA_TOPIC="bid-nebula"
 KAFKA_BROKER_POD="my-cluster-dual-role-0"
 KAFKA_NAMESPACE="kafka"
 KAFKA_POLL_INTERVAL=${KAFKA_POLL_INTERVAL:-5}
@@ -233,7 +236,7 @@ cleanup() {
     if [ -n "${QUERY_ID:-}" ]; then
         kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" >/dev/null 2>&1 || true
     fi
-    kubectl delete job datagen-run --ignore-not-found >/dev/null 2>&1 || true
+    kubectl delete job nebula-datagen-run --ignore-not-found >/dev/null 2>&1 || true
     exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -344,7 +347,7 @@ kubectl apply -f k8s/NebulaCLIDeployment.yaml
 kubectl apply -f k8s/KafkaTcpBridgeService.yaml
 kubectl apply -f k8s/KafkaTcpBridge.yaml
 kubectl delete configmap/rtracker-config --ignore-not-found
-kubectl delete configmap/datagen-config --ignore-not-found
+kubectl delete configmap/nebula-datagen-config --ignore-not-found
 kubectl apply -f k8s/NebulaDatagenConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
@@ -451,14 +454,14 @@ start_resource_logging
 # Load generation
 # ---------------------------------------------------------------------------
 echo "Starting datagen job..."
-kubectl delete job datagen-run --ignore-not-found
+kubectl delete job nebula-datagen-run --ignore-not-found
 kubectl apply -f "$DATAGEN_JOB_YAML"
 DATAGEN_APPLIED_EPOCH=$(date +%s)
 
 echo "Waiting for the datagen pod to run..."
 DATAGEN_POD=""
 for _ in $(seq 1 120); do
-    DATAGEN_POD=$(kubectl get pod -l job-name=datagen-run -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    DATAGEN_POD=$(kubectl get pod -l job-name=nebula-datagen-run -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
     [ -n "$DATAGEN_POD" ] && [ "$(kubectl get pod "$DATAGEN_POD" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ] && break
     sleep 1
 done
@@ -511,7 +514,7 @@ progress_bar "$OBSERVE_SECONDS"
 # log. Two conditions that look equivalent are NOT usable:
 #   * consumer lag == 0 — it returns to zero during the generator's silent tail
 #     (see Preflight 2), so a lag-only gate would stop the run halfway through;
-#   * `kubectl wait --for=condition=complete job/datagen-run` — the Job only
+#   * `kubectl wait --for=condition=complete job/nebula-datagen-run` — the Job only
 #     completes at duration + CSV-load, well after the last record is consumed.
 # Lag is still recorded, as a cross-check, but the log is what decides.
 # ---------------------------------------------------------------------------
@@ -593,7 +596,7 @@ PY=venv/bin/python3
 echo "Stopping query..."
 kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" || true
 QUERY_ID=""
-kubectl delete job datagen-run --ignore-not-found
+kubectl delete job nebula-datagen-run --ignore-not-found
 
 # ---------------------------------------------------------------------------
 # Run metadata — everything needed to interpret or reproduce this run, in one

@@ -1,10 +1,15 @@
 # Adapted from luftdaten-flink/k8s/topic.yaml. Partition count (8) matches the
 # replica count of the KafkaTcpBridge StatefulSet — each bridge replica is
 # assigned exactly one partition via its pod ordinal.
+#
+# Named "bid-nebula", not "bid": luftdaten-flink/k8s/topic.yaml creates a topic
+# named "bid" in the same Kafka cluster/namespace, and running both harnesses
+# around the same time caused one side's delete+recreate of "bid" to race the
+# other's, corrupting both runs' data.
 apiVersion: kafka.strimzi.io/v1
 kind: KafkaTopic
 metadata:
-  name: bid
+  name: bid-nebula
   namespace: kafka
   labels:
     strimzi.io/cluster: my-cluster

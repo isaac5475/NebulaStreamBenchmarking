@@ -47,7 +47,7 @@ spec:
             - name: KAFKA_BROKERS
               value: my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
             - name: KAFKA_TOPIC
-              value: bid
+              value: bid-nebula
             - name: TCP_PORT
               value: "9100"
           # Without a probe, a bridge pod counts as Ready the instant its
