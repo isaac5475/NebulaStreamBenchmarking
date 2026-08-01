@@ -1,5 +1,6 @@
 import os
 import re
+import signal
 import socket
 import sys
 import threading
@@ -20,6 +21,13 @@ TUPLE_DELIMITER = os.environ.get("TUPLE_DELIMITER", "\n").encode()
 # OFFSET_BEGINNING reassignment on (re)start below.
 COMMIT_INTERVAL_MESSAGES = int(os.environ.get("COMMIT_INTERVAL_MESSAGES", "200"))
 COMMIT_INTERVAL_SECONDS = float(os.environ.get("COMMIT_INTERVAL_SECONDS", "2.0"))
+
+# Touched once the consumer is assigned and the listening socket is up, and
+# probed with `exec: test -f`. A tcpSocket readiness probe cannot be used here:
+# every probe would open a connection, accept_loop would treat it as the new
+# client and close the real NES connection, and the data path would be torn
+# down on the probe interval.
+READY_FILE = os.environ.get("READY_FILE", "/tmp/kafka-tcp-bridge-ready")
 
 _conn_lock = threading.Lock()
 _conn = None
@@ -50,6 +58,11 @@ def accept_loop(server):
 def main():
     partition = resolve_partition()
 
+    # Python is PID 1 in this container, so the default SIGTERM disposition
+    # does not apply and the process would ignore termination entirely --
+    # every pod delete then burned the full grace period before SIGKILL.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
     consumer = Consumer({
         "bootstrap.servers": BROKERS,
         "group.id": f"kafka-tcp-bridge-partition-{partition}",
@@ -66,26 +79,59 @@ def main():
 
     threading.Thread(target=accept_loop, args=(server,), daemon=True).start()
 
+    with open(READY_FILE, "w") as handle:
+        handle.write(str(partition))
+
     global _conn
     uncommitted = 0
+    dropped = 0
     last_commit_time = time.monotonic()
+    last_idle_report = 0.0
     try:
         while True:
+            # Do not consume while there is no client. The previous loop polled
+            # regardless, threw the message away when _conn was None, and
+            # committed the offset anyway -- so data that never reached
+            # NebulaStream was reported as consumed, consumer lag stayed near
+            # zero, and the loss was invisible in every timeline CSV. Holding
+            # off instead leaves the backlog visible as real lag.
+            with _conn_lock:
+                have_client = _conn is not None
+            if not have_client:
+                now = time.monotonic()
+                if now - last_idle_report >= 10:
+                    print(f"no TCP client attached; not consuming (dropped so far: {dropped})",
+                          flush=True)
+                    last_idle_report = now
+                time.sleep(0.05)
+                continue
+
             msg = consumer.poll(1.0)
             if msg is None:
                 continue
             if msg.error():
                 print(f"consumer error: {msg.error()}", file=sys.stderr, flush=True)
                 continue
+
             with _conn_lock:
                 conn = _conn
-            if conn is not None:
-                try:
-                    conn.sendall(msg.value().rstrip(TUPLE_DELIMITER) + TUPLE_DELIMITER)
-                except (BrokenPipeError, ConnectionResetError):
-                    with _conn_lock:
-                        if _conn is conn:
-                            _conn = None
+            if conn is None:
+                # Client vanished between the check and the poll; the message is
+                # lost, so say so rather than committing over it.
+                dropped += 1
+                print(f"dropped 1 message (client disappeared mid-poll); total {dropped}",
+                      file=sys.stderr, flush=True)
+                continue
+
+            try:
+                conn.sendall(msg.value().rstrip(TUPLE_DELIMITER) + TUPLE_DELIMITER)
+            except (BrokenPipeError, ConnectionResetError):
+                with _conn_lock:
+                    if _conn is conn:
+                        _conn = None
+                dropped += 1
+                print(f"client disconnected; total dropped {dropped}", file=sys.stderr, flush=True)
+                continue
 
             uncommitted += 1
             now = time.monotonic()
@@ -94,6 +140,10 @@ def main():
                 uncommitted = 0
                 last_commit_time = now
     finally:
+        try:
+            os.unlink(READY_FILE)
+        except OSError:
+            pass
         consumer.close()
 
 
