@@ -1,0 +1,17 @@
+# k8s/NebulaDatagenService.yaml
+# Adapted from luftdaten-flink/k8s/DatagenService.yaml, renamed to match
+# NebulaDatagenJob.yaml's own naming (see that file's header comment for why
+# every datagen-related resource here is namespaced "nebula"). Exposes the
+# generator's TCP broadcast port so patternTest_timeseries.py can capture the
+# burst pattern as actually produced, independent of the Kafka publish path.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-datagen
+spec:
+  selector:
+    app: nebula-datagen
+  ports:
+    - port: 9090
+      targetPort: 9090
+      protocol: TCP

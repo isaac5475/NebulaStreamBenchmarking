@@ -25,6 +25,7 @@ set -e
 #
 # Usage:
 #   ./run.sh [--query FILE] [--skip-build|-s] [--skip-infra] [--run-dir DIR]
+#            [--plot-pattern-out FILE]
 
 # See luftdaten-flink/run.sh for why flock is used instead of a PID file
 # (PID reuse on a long-uptime host). Distinct lockfile path so the two
@@ -51,13 +52,15 @@ SKIP_BUILD=false
 SKIP_INFRA=false
 RUN_DIR=""
 QUERY_FILE=""
+PLOT_PATTERN_OUT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --skip-build|-s) SKIP_BUILD=true; shift ;;
-        --skip-infra)    SKIP_INFRA=true; shift ;;
-        --run-dir)       RUN_DIR="$2"; shift 2 ;;
-        --query)         QUERY_FILE="$2"; shift 2 ;;
-        -*) echo "Unknown option: $1"; echo "Usage: ./run.sh [--query FILE] [--skip-build] [--skip-infra] [--run-dir DIR]"; exit 1 ;;
+        --skip-build|-s)     SKIP_BUILD=true; shift ;;
+        --skip-infra)        SKIP_INFRA=true; shift ;;
+        --run-dir)           RUN_DIR="$2"; shift 2 ;;
+        --query)             QUERY_FILE="$2"; shift 2 ;;
+        --plot-pattern-out)  PLOT_PATTERN_OUT="$2"; shift 2 ;;
+        -*) echo "Unknown option: $1"; echo "Usage: ./run.sh [--query FILE] [--skip-build] [--skip-infra] [--run-dir DIR] [--plot-pattern-out FILE]"; exit 1 ;;
         *)  QUERY_FILE="$1"; shift ;;
     esac
 done
@@ -349,6 +352,10 @@ kubectl apply -f k8s/KafkaTcpBridge.yaml
 kubectl delete configmap/rtracker-config --ignore-not-found
 kubectl delete configmap/nebula-datagen-config --ignore-not-found
 kubectl apply -f k8s/NebulaDatagenConfig.yaml
+# Idempotent; only actually needed on a freshly (re)created cluster, but
+# --plot-pattern-out depends on it existing, so it is applied unconditionally
+# rather than adding a first-run-only special case (mirrors luftdaten-flink).
+kubectl apply -f k8s/NebulaDatagenService.yaml
 kubectl apply -f k8s/RtrackerNebulaConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
 kubectl apply -f k8s/RtrackerNebulaService.yaml
@@ -504,6 +511,75 @@ PRODUCTION_START_TIME=$(iso_now)
 echo "First record observed after ${DATAGEN_LOAD_SECONDS}s of CSV loading."
 echo "Measurement window: ${OBSERVE_SECONDS}s starting now."
 
+# ---------------------------------------------------------------------------
+# Optional: capture the burst pattern as actually produced. Runs in the
+# background, concurrently with the observe/drain window below, against the
+# nebula-datagen Service's TCP broadcast (independent of the Kafka publish
+# path, so this cannot perturb the measurement). One period is enough to show
+# a full burst/baseline/silent-tail cycle; +30s covers the port-forward's own
+# connection setup so the capture doesn't miss the very start of a period.
+#
+# Ported from luftdaten-flink/run.sh, including a fix discovered there: "first
+# record in Kafka" (used to gate everything above) does not prove the
+# generator's TCP acceptor is bound yet -- it runs on a separate thread from
+# Kafka publishing, so there is a real startup race. A bare `/dev/tcp` probe
+# against the LOCAL forwarded port cannot detect this: kubectl port-forward
+# accepts the local connection immediately and only discovers the remote pod
+# port isn't listening a moment later, at which point (observed in practice)
+# it doesn't just fail that one connection -- the whole port-forward process
+# exits ("lost connection to pod"), taking down the tunnel for every
+# subsequent attempt too. So instead of trusting a probe, launch the real
+# capture and check a few seconds later whether it is still alive: a
+# connection-refused failure exits almost immediately, while a successful
+# connection is still blocked reading the stream.
+# ---------------------------------------------------------------------------
+PATTERN_PLOT_PID=""
+PATTERN_PORTFWD_PID=""
+if [ -n "$PLOT_PATTERN_OUT" ]; then
+    PATTERN_LOCAL_PORT=${PATTERN_LOCAL_PORT:-19093}
+    PATTERN_CAPTURE_SECONDS=$(( DATAGEN_PERIOD_MS / 1000 + 30 ))
+    # patternTest_timeseries.py's --timeout is a per-read socket timeout, not a
+    # capture budget: it raises (uncaught) the instant no byte arrives within
+    # that window. The burst pattern's own silent tail (SILENT_SECONDS,
+    # computed above in Preflight 2) routinely exceeds the script's 5s
+    # default, which crashes the capture partway through every single time
+    # this pattern is used -- so it must always be overridden here, not just
+    # when SILENT_SECONDS>0.
+    PATTERN_READ_TIMEOUT=$(( ${SILENT_SECONDS:-0} + 30 ))
+    [ "$PATTERN_READ_TIMEOUT" -lt 30 ] && PATTERN_READ_TIMEOUT=30
+    mkdir -p "$(dirname "$PLOT_PATTERN_OUT")"
+    PATTERN_PY=venv/bin/python3; [ -x "$PATTERN_PY" ] || PATTERN_PY=python3
+
+    for attempt in 1 2 3 4 5; do
+        kubectl port-forward svc/nebula-datagen "${PATTERN_LOCAL_PORT}:9090" \
+            > /tmp/nes-pattern-portforward.log 2>&1 &
+        PATTERN_PORTFWD_PID=$!
+        sleep 2
+
+        echo "Capturing burst pattern for ${PATTERN_CAPTURE_SECONDS}s (read timeout ${PATTERN_READ_TIMEOUT}s) -> $PLOT_PATTERN_OUT (attempt ${attempt}/5, background)..."
+        "$PATTERN_PY" infra/datagen_parallel/patternTest_timeseries.py \
+            --host 127.0.0.1 --port "$PATTERN_LOCAL_PORT" \
+            --timeout "$PATTERN_READ_TIMEOUT" \
+            --duration "$PATTERN_CAPTURE_SECONDS" \
+            --out "$PLOT_PATTERN_OUT" \
+            --csv "${PLOT_PATTERN_OUT%.png}.csv" \
+            > /tmp/nes-pattern-plot.log 2>&1 &
+        PATTERN_PLOT_PID=$!
+
+        sleep 3
+        if kill -0 "$PATTERN_PLOT_PID" 2>/dev/null; then
+            break
+        fi
+        echo "  pattern capture failed fast (port-forward likely raced the generator's TCP bind) -- retrying..."
+        kill "$PATTERN_PORTFWD_PID" 2>/dev/null || true
+        wait "$PATTERN_PORTFWD_PID" 2>/dev/null || true
+        PATTERN_PLOT_PID=""
+        PATTERN_PORTFWD_PID=""
+        sleep 2
+    done
+    [ -z "$PATTERN_PLOT_PID" ] && echo "  WARNING: burst pattern capture did not connect after 5 attempts -- see /tmp/nes-pattern-plot.log"
+fi
+
 progress_bar "$OBSERVE_SECONDS"
 
 # ---------------------------------------------------------------------------
@@ -561,6 +637,17 @@ echo "Wall clock total: ${RUN_DURATION}s | measured window: ${MEASURED_WINDOW}s 
 # ---------------------------------------------------------------------------
 # Collect results
 # ---------------------------------------------------------------------------
+if [ -n "$PATTERN_PLOT_PID" ]; then
+    echo "Waiting for burst pattern capture to finish..."
+    wait "$PATTERN_PLOT_PID" 2>/dev/null || echo "  (pattern capture exited non-zero; see /tmp/nes-pattern-plot.log)"
+    if [ -s "$PLOT_PATTERN_OUT" ]; then
+        echo "  burst pattern plot: $PLOT_PATTERN_OUT"
+    else
+        echo "  WARNING: no burst pattern plot was produced — check /tmp/nes-pattern-plot.log"
+    fi
+fi
+[ -n "$PATTERN_PORTFWD_PID" ] && kill "$PATTERN_PORTFWD_PID" 2>/dev/null || true
+
 echo "Collecting datagen log..."
 kill "$DATAGEN_LOG_PID" 2>/dev/null || true
 wait "$DATAGEN_LOG_PID" 2>/dev/null || true
