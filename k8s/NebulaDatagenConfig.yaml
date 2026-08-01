@@ -1,8 +1,24 @@
-# Adapted from luftdaten-flink/k8s/DatagenConfig.yaml's config.kafka.yaml key.
-# NS's own config/datagen/config.kafka.yaml (used by compose) points at a
-# different dataset (data/smart_water/data.csv) that doesn't match the SPS30
-# schema Q1-Q5 expect -- this ConfigMap uses the real SPS30 dataset instead,
-# so nebula benchmark runs are comparable to flink's runs of the same queries.
+# k8s/NebulaDatagenConfig.yaml
+#
+# The config.kafka.yaml key below is kept IDENTICAL to
+# luftdaten-flink/k8s/DatagenConfig.yaml. Both systems are driven by the same
+# generator binary (infra/datagen_parallel, same submodule commit), so any
+# difference here makes the Flink-vs-NebulaStream comparison meaningless.
+# Change the two files together or not at all.
+#
+# Only the config.kafka.yaml key is carried over; the flink ConfigMap also
+# holds config.mqtt.yaml and config.yaml, which neither Job mounts.
+#
+# Schedule characteristics implied by these values (both harnesses print them
+# as preflight output, and both record them in run metadata):
+#   expected records = data_rate * duration*1000/period = 30,265,012
+#   dataset rows     = 30,265,013 -> the run stops just short of wrapping the
+#                      CSV. Wrapping would send event time ~2 years backwards
+#                      mid-run and every windowed query would drop the rest.
+#   silent tail      = 1 - distribution - (1 - fraction) = 0.4 of every period
+#                    = 120s of every 300s period generates no records at all.
+#                      That is the generator's own schedule, not truncation --
+#                      it is why a 600s run's data ends well before 600s.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,7 +26,7 @@ metadata:
   namespace: default
 data:
   config.kafka.yaml: |
-    data_rate: 76566253   ## 1/4 size of dataset for 2021/22
+    data_rate: 15132506   ## 1/2 size of dataset for 2021/22
     period: 300000  ## 1/2 of duration (5 mins)
     chunk_size: 1900000
 
@@ -21,7 +37,7 @@ data:
 
     data_source:
       type: "csv"
-      file: "data/sps30_2021_parsed_timestamp_comma_separated_clean.csv"
+      file: "data/data.csv"
 
     duration: 600 ##  10 mins
     host: "0.0.0.0"

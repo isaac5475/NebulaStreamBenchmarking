@@ -8,12 +8,24 @@ Input format per line:
   latency (ms)                                                 event_ts         ingestion_ts
 """
 
+import os
 import re
 import sys
+import gzip
 import math
 import argparse
 import bisect
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# Plausible bounds for a millisecond epoch timestamp and for an end-to-end
+# latency. rtracker's 16 worker threads append concurrently, so a line can be
+# torn; an unvalidated torn line yields a nonsensical timestamp that drags the
+# x-axis across decades, or a negative latency that pulls the mean below zero.
+TS_MIN_MS = 1_000_000_000_000
+TS_MAX_MS = 9_999_999_999_999
+LATENCY_MAX_MS = 600_000
 
 
 def parse_line(line: str):
@@ -28,22 +40,41 @@ def parse_line(line: str):
         return None
     try:
         latency_ms = int(parts[0])
+        event_ts = int(parts[-2])
         ingestion_ts = int(parts[-1])
-        return latency_ms, ingestion_ts
     except ValueError:
         return None
+
+    if not (TS_MIN_MS < ingestion_ts < TS_MAX_MS and TS_MIN_MS < event_ts < TS_MAX_MS):
+        return None
+    if not (0 <= latency_ms <= LATENCY_MAX_MS):
+        return None
+    # rtracker writes column 0 as (ingestion - event); a mismatch means the line
+    # was interleaved by another writer thread.
+    if abs((ingestion_ts - event_ts) - latency_ms) > 1:
+        return None
+    return latency_ms, ingestion_ts
 
 
 def load(path: str):
     latencies = []
     timestamps = []
-    with open(path) as f:
+    total = 0
+    # run_all_queries.sh gzips the latency log after the measurement, matching
+    # the flink harness, so both forms have to be readable here.
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt", errors="replace") as f:
         for line in f:
+            total += 1
             result = parse_line(line)
             if result:
                 latency_ms, ingestion_ts = result
                 latencies.append(latency_ms)
                 timestamps.append(ingestion_ts)
+    rejected = total - len(latencies)
+    if rejected:
+        print(f"WARNING: rejected {rejected} of {total} lines as malformed "
+              f"({100.0 * rejected / total:.3f}%)", file=sys.stderr)
     return timestamps, latencies
 
 
@@ -121,6 +152,11 @@ def plot(timestamps, latencies, sorted_latencies, p50, p90, output_path: str = N
     plt.tight_layout()
 
     if output_path:
+        # savefig raises FileNotFoundError when the parent directory does not
+        # exist. run.sh used to invoke this with `-o plots/...` and swallow the
+        # failure, so a suite that had already had plots/ removed produced a
+        # plot for the first query only and silently none for the rest.
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         plt.savefig(output_path, dpi=150)
         print(f"Saved to {output_path}")
     else:

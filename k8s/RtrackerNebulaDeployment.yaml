@@ -7,6 +7,15 @@ metadata:
   name: rtracker-nebula
 spec:
   replicas: 1
+  # Recreate, not the default RollingUpdate. run.sh restarts this Deployment
+  # before every query so each query gets a fresh latency_output.log, and the
+  # log lives on a hostPath shared by every replica. Under RollingUpdate the
+  # new pod starts while the old one is still terminating, truncates the file
+  # the old pod still holds an fd on, and the two then interleave writes into
+  # it -- so the beginning of a query's trace could contain the tail of the
+  # previous query's.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: rtracker-nebula
@@ -33,6 +42,11 @@ spec:
             name: rtracker-config
 
         - name: data
+          # Path on the Minikube node, not on the developer host. The previous
+          # value (/home/murat/BA/NS/latency-logs) was a leftover from another
+          # machine -- it happened to work only because DirectoryOrCreate
+          # silently created it inside the node. run.sh pre-creates and chmods
+          # this alongside the other hostPaths it manages.
           hostPath:
-            path: /home/murat/BA/NS/latency-logs
+            path: /home/docker/latency-logs
             type: DirectoryOrCreate

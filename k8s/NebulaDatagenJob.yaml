@@ -9,9 +9,17 @@ metadata:
   labels:
     app: datagen
 spec:
-  activeDeadlineSeconds: 660
+  # Kept identical to luftdaten-flink/k8s/DatagenJob.yaml.
+  # duration (600s in NebulaDatagenConfig) + CSV load + librdkafka flush, with
+  # margin. The generator's own `duration` timer starts AFTER it has parsed the
+  # 3.77 GB / 30.2M-row CSV into memory (measured: 9s warm page cache,
+  # considerably more cold), so 660s left only ~50s of margin; 780s makes a
+  # cold-cache load safe.
+  activeDeadlineSeconds: 780
   backoffLimit: 0
-  ttlSecondsAfterFinished: 60
+  # 600, not 60: the harness streams the generator log while it runs, but a
+  # longer TTL also leaves the pod inspectable after a failed run.
+  ttlSecondsAfterFinished: 600
   template:
     metadata:
       labels:
@@ -29,6 +37,8 @@ spec:
               value: /usr/local/bin/datagen_shared
             - name: DATAGEN_CONFIG
               value: /app/config/config.kafka.yaml
+          # Deliberately no resources block, matching the flink DatagenJob: the
+          # generator must contend for the node identically under both systems.
           volumeMounts:
             - mountPath: /app/config/
               name: config

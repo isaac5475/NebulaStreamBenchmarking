@@ -1,29 +1,34 @@
 #!/bin/bash
-# run.sh
-#
-# Single-query NES (NebulaStream) benchmark orchestrator. Modeled on
-# luftdaten-flink/run.sh -- sets up Minikube + Kafka + the nebula
-# worker/cli/bridge/rtracker stack, submits one query, runs it for
-# SLEEP_SECONDS while logging Kafka lag, worker pod events, and resource
-# usage, then collects latency results and stops the query.
-#
-# Usage:
-#   ./run.sh <query-file> [--skip-build|-s] [--skip-rollout|-r]
-#
-# <query-file> is a filename under queries/ (e.g.
-# Q1AQIHazardLevelStatelessFilterSPS30.yaml), mounted into both the
-# nebula-worker and nebula-cli containers at /catalog/<query-file>.
-#
-# Prerequisite (not automated by this script, same as luftdaten-flink/run.sh):
-# the SPS30 dataset (data/sps30_2021_parsed_timestamp_comma_separated_clean.csv)
-# must already exist under /home/docker/dataset/ inside the Minikube node --
-# see the commented-out sync block in luftdaten-flink/run.sh for the manual
-# steps used to place it there.
 set -e
 
-# See luftdaten-flink/run.sh for the reasoning behind using flock instead of
-# a PID file (stale PID reuse on long-uptime hosts). Distinct lockfile path
-# from flink's so the two projects' run.sh scripts don't block each other.
+# run.sh — single-query NebulaStream benchmark orchestrator.
+#
+# Deliberately mirrors luftdaten-flink/run.sh section for section: same
+# argument names, same measurement window derivation, same preflights, same
+# drain gate, same run-metadata schema, same config snapshot. The two systems
+# are compared against each other, so anything that differs here has to be a
+# genuine NebulaStream/Flink difference rather than a harness difference.
+#
+# What is genuinely different, and why:
+#   * There is no operator/CRD layer. A query is submitted with `nes-cli start`
+#     against a long-lived nebula-worker Deployment, so the "wait for RUNNING"
+#     step is replaced by parsing the returned query id.
+#   * Kafka is not consumed by the engine directly. A kafka-tcp-bridge
+#     StatefulSet (one replica per partition) re-serves the topic as TCP
+#     sources, so each replica runs its own consumer group
+#     ("kafka-tcp-bridge-partition-N") instead of Flink's single
+#     "luftdaten-benchmark" group. consumer_lag() aggregates across them.
+#   * The bridge has to be restarted whenever the topic is recreated, because
+#     its consumer.assign() runs once at startup.
+#   * There is no autoscaler and no per-vertex parallelism, so there is no
+#     equivalent of utils/flink_metrics_logging.sh.
+#
+# Usage:
+#   ./run.sh [--query FILE] [--skip-build|-s] [--skip-infra] [--run-dir DIR]
+
+# See luftdaten-flink/run.sh for why flock is used instead of a PID file
+# (PID reuse on a long-uptime host). Distinct lockfile path so the two
+# projects' run.sh scripts don't block each other.
 LOCKFILE="/tmp/nes-run.lock"
 exec 200>"$LOCKFILE"
 if ! flock -n 200; then
@@ -33,208 +38,408 @@ if ! flock -n 200; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 source "$SCRIPT_DIR/utils/progress_bar.sh"
 source "$SCRIPT_DIR/utils/timeline_logging.sh"
 source "$SCRIPT_DIR/utils/resource_logging.sh"
 
+# ---------------------------------------------------------------------------
+# Arguments (same set as the flink harness, plus --query: flink selects its job
+# by rewriting entryClass in FlinkDeployment.yaml, NES needs the file name).
+# ---------------------------------------------------------------------------
 SKIP_BUILD=false
-SKIP_ROLLOUT=false
+SKIP_INFRA=false
+RUN_DIR=""
 QUERY_FILE=""
-for arg in "$@"; do
-    case "$arg" in
-        --skip-build|-s)
-            SKIP_BUILD=true
-            ;;
-        --skip-rollout|-r)
-            SKIP_ROLLOUT=true
-            ;;
-        *)
-            QUERY_FILE="$arg"
-            ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-build|-s) SKIP_BUILD=true; shift ;;
+        --skip-infra)    SKIP_INFRA=true; shift ;;
+        --run-dir)       RUN_DIR="$2"; shift 2 ;;
+        --query)         QUERY_FILE="$2"; shift 2 ;;
+        -*) echo "Unknown option: $1"; echo "Usage: ./run.sh [--query FILE] [--skip-build] [--skip-infra] [--run-dir DIR]"; exit 1 ;;
+        *)  QUERY_FILE="$1"; shift ;;
     esac
 done
 
-if [ -z "$QUERY_FILE" ]; then
-    echo "ERROR: usage: ./run.sh <query-file> [--skip-build|-s] [--skip-rollout|-r]"
-    exit 1
-fi
+[ -z "$QUERY_FILE" ] && { echo "ERROR: no query given. Usage: ./run.sh --query <file-under-queries/>"; exit 1; }
+[ -f "$SCRIPT_DIR/queries/$QUERY_FILE" ] || { echo "ERROR: queries/$QUERY_FILE not found."; exit 1; }
+QUERY_NAME="${QUERY_FILE%.yaml}"
 
-if [ ! -f "$SCRIPT_DIR/queries/$QUERY_FILE" ]; then
-    echo "ERROR: queries/$QUERY_FILE not found."
-    exit 1
-fi
-
+# .env holds plain assignments, so sourcing it would overwrite anything the
+# caller exported. run_all_queries.sh passes SLEEP_SECONDS through the
+# environment (and unsets it when the window should be derived), so the
+# caller's value has to win. The flink harness gets away with a bare `source`
+# only because its .env does not define SLEEP_SECONDS.
+_SLEEP_OVERRIDE="${SLEEP_SECONDS:-}"
+_RESTART_OVERRIDE="${RESTART_WORKER_BETWEEN_QUERIES:-}"
 source ./.env
-echo "Query: $QUERY_FILE"
-echo "Sleep: $SLEEP_SECONDS"
+[ -n "$_SLEEP_OVERRIDE" ] && SLEEP_SECONDS="$_SLEEP_OVERRIDE" || unset SLEEP_SECONDS
+[ -n "$_RESTART_OVERRIDE" ] && RESTART_WORKER_BETWEEN_QUERIES="$_RESTART_OVERRIDE"
+
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+
+if [ -n "$RUN_DIR" ]; then
+    mkdir -p "$RUN_DIR"
+    BENCHMARK_TIMELINE_DIR="$RUN_DIR"
+    PLOTS_DIR="$RUN_DIR"
+    LATENCY_DIR="$RUN_DIR"
+else
+    BENCHMARK_TIMELINE_DIR="benchmark_timeline"
+    PLOTS_DIR="plots"
+    LATENCY_DIR="latency-logs"
+    mkdir -p "$BENCHMARK_TIMELINE_DIR" "$PLOTS_DIR" "$LATENCY_DIR"
+fi
+export BENCHMARK_TIMELINE_DIR
 
 # Config used by utils/timeline_logging.sh
 KAFKA_TOPIC="bid"
 KAFKA_BROKER_POD="my-cluster-dual-role-0"
 KAFKA_NAMESPACE="kafka"
-KAFKA_POLL_INTERVAL=2
-KAFKA_EXEC_TIMEOUT=3
+KAFKA_POLL_INTERVAL=${KAFKA_POLL_INTERVAL:-5}
+# Was 3s, which is SHORTER than a `kafka-consumer-groups.sh --describe` (it
+# starts a JVM inside the broker pod on every poll). Roughly half of all lag
+# samples in the archived NES runs came back empty and were written as NA, and
+# the polls failed preferentially while the broker was busy — i.e. exactly
+# during the bursts — so peak lag was systematically under-sampled.
+KAFKA_EXEC_TIMEOUT=${KAFKA_EXEC_TIMEOUT:-20}
 WORKER_POD_LABEL="app=nebula-worker"
+BRIDGE_GROUP_PREFIX="kafka-tcp-bridge-partition-"
 
-echo "Checking Minikube status..."
-if minikube status >/dev/null 2>&1; then
-    echo "Minikube already running."
-else
-    echo "Starting Minikube"
-    minikube start --driver=docker --cpus=12 --memory=12g
+DATAGEN_CONFIG_YAML="k8s/NebulaDatagenConfig.yaml"
+DATAGEN_JOB_YAML="k8s/NebulaDatagenJob.yaml"
+
+# ---------------------------------------------------------------------------
+# Helpers
+#
+# `bc` is NOT installed on this host — piping the timing-variance calculation
+# through it silently produced an empty value and therefore INVALID metadata
+# JSON (`"...": ,`) in every run recorded before this. All arithmetic goes
+# through awk, which is always present.
+# ---------------------------------------------------------------------------
+fdiv() { awk -v a="$1" -v b="$2" -v s="${3:-2}" 'BEGIN{ if (b+0==0) print "null"; else printf "%.*f", s, a/b }'; }
+now_epoch_ms() { date +%s%3N; }
+iso_now() { date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"; }
+
+# Sum of the topic's latest offsets across all partitions = total records ever
+# produced into it (the topic is recreated empty for every run, so this is the
+# authoritative count of what the load generator actually delivered).
+topic_end_offsets() {
+    timeout -k 2 15 kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
+        bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic "$KAFKA_TOPIC" 2>/dev/null \
+        | awk -F':' '{s+=$3} END{print s+0}'
+}
+
+# Total consumer lag across partitions. Flink has one consumer group; here each
+# bridge replica owns one partition under its own group id, so the sum is taken
+# over every group matching the bridge's naming convention.
+consumer_lag() {
+    timeout -k 2 20 kubectl exec "$KAFKA_BROKER_POD" -n "$KAFKA_NAMESPACE" -- \
+        bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+        --describe --all-groups 2>/dev/null \
+        | awk -v pre="$BRIDGE_GROUP_PREFIX" \
+            'index($1, pre)==1 && $3 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ {s+=$6; n++} END{print (n?s+0:"NA")}'
+}
+
+# ---------------------------------------------------------------------------
+# Read the datagen schedule out of the ConfigMap so the harness can align its
+# measurement window with the load it is actually about to generate, instead of
+# a hardcoded SLEEP_SECONDS that has to be kept in sync by hand.
+# ---------------------------------------------------------------------------
+dg() { awk -v key="$1" '
+    /config\.kafka\.yaml:/ {inblock=1; next}
+    /^  [a-z._]+\.yaml:/  {if (inblock) exit}
+    inblock && $1 == key":" {gsub(/#.*/,"",$2); print $2+0; exit}
+' "$DATAGEN_CONFIG_YAML"; }
+
+DATAGEN_DURATION=$(dg duration)
+DATAGEN_PERIOD_MS=$(dg period)
+DATAGEN_DATA_RATE=$(dg data_rate)
+DATAGEN_FRACTION=$(awk '/config\.kafka\.yaml:/{b=1} b && /fraction:/{gsub(/#.*/,"",$3); print $3+0; exit}' "$DATAGEN_CONFIG_YAML")
+DATAGEN_DISTRIBUTION=$(awk '/config\.kafka\.yaml:/{b=1} b && /distribution:/{gsub(/#.*/,"",$3); print $3+0; exit}' "$DATAGEN_CONFIG_YAML")
+
+: "${DATAGEN_DURATION:=600}"
+: "${DATAGEN_PERIOD_MS:=300000}"
+: "${DATAGEN_DATA_RATE:=0}"
+
+# Drain margin: how long to keep observing after the generator stops, so the
+# backlog-drain tail (the most interesting part of a bursty run) is captured.
+DRAIN_MARGIN=${DRAIN_MARGIN:-90}
+
+# The measurement window starts when the FIRST record hits Kafka, not when the
+# datagen Job object is created. SLEEP_SECONDS is still honoured if set, so
+# existing invocations keep working, but the default is derived.
+OBSERVE_SECONDS=${SLEEP_SECONDS:-$((DATAGEN_DURATION + DRAIN_MARGIN))}
+
+echo "============================================================"
+echo "Query: $QUERY_NAME"
+echo "Datagen schedule (from $DATAGEN_CONFIG_YAML):"
+echo "  data_rate     : $DATAGEN_DATA_RATE records per period"
+echo "  period        : $DATAGEN_PERIOD_MS ms"
+echo "  duration      : ${DATAGEN_DURATION}s"
+echo "  fraction      : $DATAGEN_FRACTION (share of records inside the burst)"
+echo "  distribution  : $DATAGEN_DISTRIBUTION (share of the period the burst occupies)"
+echo "  observe window: ${OBSERVE_SECONDS}s from first record (drain margin ${DRAIN_MARGIN}s)"
+echo "============================================================"
+
+# --- Preflight 1: dataset wrap ------------------------------------------------
+# The generator walks the CSV circularly (idx = (idx+1) % dataset.size()), and
+# Q3/Q4/Q5 window on the dataset's own timestampParsed column. If it wraps,
+# event time jumps ~2 years BACKWARDS mid-run and every record after the wrap is
+# late, so the windowed queries silently drop it and stop emitting. The number of
+# records emitted must therefore stay below the dataset row count.
+DATASET_ROWS=${DATASET_ROWS:-30265013}   # /home/docker/dataset/data.csv on the minikube node
+EXPECTED_RECORDS=$(awk -v r="$DATAGEN_DATA_RATE" -v d="$DATAGEN_DURATION" -v p="$DATAGEN_PERIOD_MS" \
+    'BEGIN{ printf "%d", r * (d * 1000.0 / p) }')
+echo "Preflight: expected records this run = $EXPECTED_RECORDS (dataset has $DATASET_ROWS rows)"
+if [ "$EXPECTED_RECORDS" -gt "$DATASET_ROWS" ]; then
+    echo "  !! WARNING: the generator will WRAP the dataset ($EXPECTED_RECORDS > $DATASET_ROWS)."
+    echo "  !! Event time jumps backwards on wrap -> windowed queries (Q3/Q4/Q5) will drop"
+    echo "  !! everything after that point and their latency logs will end early."
 fi
 
-echo "Syncing queries/ onto the Minikube node..."
-# NebulaWorkerDeployment.yaml / NebulaCLIDeployment.yaml mount /home/docker/{queries,output,state}/
-# as hostPaths -- paths on the Minikube node's own filesystem (a separate
-# container under --driver=docker), not this repo checkout. Nothing copies
-# queries/*.yaml there on its own, so nes-cli would otherwise fail with
-# "Topology file specified with -t does not exist". Re-synced every run so
-# query edits are always picked up.
-minikube ssh -- "sudo mkdir -p /home/docker/queries /home/docker/output /home/docker/state && sudo chmod -R 0777 /home/docker/queries /home/docker/output /home/docker/state"
-for f in "$SCRIPT_DIR"/queries/*.yaml; do
-    minikube cp "$f" "/home/docker/queries/$(basename "$f")"
-done
-
-echo "Checking metrics-server (required for resource usage logging)..."
-if ! minikube addons list 2>/dev/null | grep -q "metrics-server.*enabled"; then
-    echo "Enabling metrics-server..."
-    minikube addons enable metrics-server
-    echo "Waiting a moment for metrics-server to start reporting..."
-    sleep 15
+# --- Preflight 2: silent tail -------------------------------------------------
+# The burst pattern packs `fraction` of the records into the first
+# `distribution` share of the period, then places the REST at exactly one record
+# per bucket immediately after — leaving the end of every period with no records
+# at all whenever distribution < fraction. That silent tail is why stored runs
+# cover well under their configured duration: it is not truncation, it is the
+# generator's own schedule.
+if [ -n "$DATAGEN_FRACTION" ] && [ -n "$DATAGEN_DISTRIBUTION" ]; then
+    SILENT_FRACTION=$(awk -v f="$DATAGEN_FRACTION" -v d="$DATAGEN_DISTRIBUTION" \
+        'BEGIN{ s = 1 - d - (1 - f); if (s < 0) s = 0; printf "%.3f", s }')
+    SILENT_SECONDS=$(awk -v s="$SILENT_FRACTION" -v p="$DATAGEN_PERIOD_MS" 'BEGIN{printf "%.0f", s*p/1000}')
+    echo "Preflight: expected silent tail = ${SILENT_SECONDS}s at the end of every ${DATAGEN_PERIOD_MS}ms period"
+    echo "           (i.e. $(awk -v s="$SILENT_FRACTION" 'BEGIN{printf "%.0f", s*100}')% of each period generates no"
+    echo "           records at all, so the last record of this run lands well before the window closes)."
 fi
 
-echo "Checking Kafka (Strimzi)..."
-kubectl get namespace kafka >/dev/null 2>&1 || kubectl create namespace kafka
+RUN_START_TIME=$(iso_now)
+RUN_START_EPOCH=$(date +%s)
+echo "Run started at: $RUN_START_TIME (epoch: $RUN_START_EPOCH)"
 
-if ! kubectl get crd kafkas.kafka.strimzi.io >/dev/null 2>&1; then
-    echo "Installing Strimzi operator..."
-    kubectl apply --server-side -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
-    kubectl wait --for=condition=Available --timeout=300s -n kafka deploy/strimzi-cluster-operator
-    rm -rf ~/.kube/cache/discovery/
+# Anything that ends this script after the query has been submitted — Ctrl+C, a
+# dropped SSH session, or set -e firing on any kubectl call — would otherwise
+# leave the NES query running, the datagen Job producing into the topic, and the
+# polling subshells alive, so the next query in the suite would run against a
+# cluster still executing the previous one.
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    [ "$rc" -eq 0 ] || echo "run.sh exiting with status $rc — tearing down..."
+    stop_timeline_logging >/dev/null 2>&1 || true
+    stop_resource_logging >/dev/null 2>&1 || true
+    [ -n "${DATAGEN_LOG_PID:-}" ] && kill "$DATAGEN_LOG_PID" 2>/dev/null
+    if [ -n "${QUERY_ID:-}" ]; then
+        kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" >/dev/null 2>&1 || true
+    fi
+    kubectl delete job datagen-run --ignore-not-found >/dev/null 2>&1 || true
+    exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+# ---------------------------------------------------------------------------
+# One-time cluster prerequisites
+# ---------------------------------------------------------------------------
+if [ "$SKIP_INFRA" = true ]; then
+    echo "Skipping cluster prerequisite checks (--skip-infra)."
 else
-    echo "Strimzi CRDs already installed."
-    kubectl wait --for=condition=Available --timeout=120s -n kafka deploy/strimzi-cluster-operator 2>/dev/null || true
-fi
+    echo "Checking Minikube status..."
+    if minikube status >/dev/null 2>&1; then
+        echo "Minikube already running."
+    else
+        echo "Starting Minikube"
+        minikube start --driver=docker --cpus=12 --memory=12g
+    fi
 
-kubectl apply -f k8s/KafkaCluster.yaml
-echo "Waiting for Kafka cluster to be ready..."
-kubectl wait kafka/my-cluster --for=condition=Ready --timeout=600s -n kafka
-kubectl apply -f k8s/KafkaTopic.yaml
+    echo "Checking metrics-server (required for resource usage logging)..."
+    if ! minikube addons list 2>/dev/null | grep -q "metrics-server.*enabled"; then
+        echo "Enabling metrics-server..."
+        minikube addons enable metrics-server
+        echo "Waiting a moment for metrics-server to start reporting..."
+        sleep 15
+    fi
 
-echo "Checking nebula-worker / nebula-cli..."
-if ! kubectl get deployment nebula-worker >/dev/null 2>&1; then
-    # Service must exist before the Deployment or the worker crashes on a
-    # DNS lookup of its own name (see README.md's Notes section).
-    kubectl apply -f k8s/NebulaWorkerService.yaml
-    kubectl apply -f k8s/NebulaWorkerDeployment.yaml
-    kubectl apply -f k8s/NebulaCLIDeployment.yaml
-    kubectl rollout status deployment/nebula-worker --timeout=120s
-    kubectl rollout status deployment/nebula-cli --timeout=60s
-else
-    echo "nebula-worker/nebula-cli already running."
-    if [ "${RESTART_WORKER_BETWEEN_QUERIES:-false}" = "true" ]; then
-        echo "RESTART_WORKER_BETWEEN_QUERIES=true -- restarting nebula-worker..."
-        kubectl rollout restart deployment/nebula-worker
-        kubectl rollout status deployment/nebula-worker --timeout=120s
+    # NebulaWorkerDeployment/NebulaCLIDeployment mount /home/docker/{queries,
+    # output,state}/ as hostPaths on the Minikube node — nothing copies
+    # queries/*.yaml there on its own, so nes-cli would fail with "Topology file
+    # specified with -t does not exist". Each `minikube cp` is a separate ssh
+    # round-trip, so they run concurrently.
+    echo "Syncing queries/ onto the Minikube node..."
+    minikube ssh -- "sudo mkdir -p /home/docker/queries /home/docker/output /home/docker/state /home/docker/latency-logs && sudo chmod -R 0777 /home/docker/queries /home/docker/output /home/docker/state /home/docker/latency-logs"
+    for f in "$SCRIPT_DIR"/queries/*.yaml; do
+        minikube cp "$f" "/home/docker/queries/$(basename "$f")" &
+    done
+    wait
+
+    echo "Checking Kafka (Strimzi)..."
+    kubectl get namespace kafka >/dev/null 2>&1 || kubectl create namespace kafka
+
+    if ! kubectl get crd kafkas.kafka.strimzi.io >/dev/null 2>&1; then
+        echo "Installing Strimzi operator..."
+        kubectl apply --server-side -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
+        kubectl wait --for=condition=Available --timeout=300s -n kafka deploy/strimzi-cluster-operator
+        rm -rf ~/.kube/cache/discovery/
+    else
+        echo "Strimzi CRDs already installed."
+        kubectl wait --for=condition=Available --timeout=120s -n kafka deploy/strimzi-cluster-operator 2>/dev/null || true
+    fi
+
+    kubectl apply -f k8s/KafkaCluster.yaml
+    echo "Waiting for Kafka cluster to be ready..."
+    kubectl wait kafka/my-cluster --for=condition=Ready --timeout=600s -n kafka
+
+    # The python venv is a per-suite invariant too; creating it and running pip
+    # for every single query cost ~10-20s each time for no benefit.
+    if [ ! -x venv/bin/python3 ] || ! venv/bin/python3 -c "import matplotlib, pandas" 2>/dev/null; then
+        echo "Preparing python venv..."
+        python3 -m venv venv
+        venv/bin/pip install -q -r requirements.txt
+    else
+        echo "python venv already prepared."
     fi
 fi
 
 if [ "$SKIP_BUILD" = true ]; then
     echo "Skipping image build/load (--skip-build)."
 else
-    # Must happen before kafka-tcp-bridge is deployed below -- on a fresh
-    # cluster its StatefulSet has nothing to pull otherwise, and the
-    # rollout-status wait times out (kafka-tcp-bridge:local is a local-only
-    # tag, never in any registry).
+    # The three images share no layers and no build context, so building and
+    # loading them serially just adds their durations together.
     echo "Building images"
-    (cd infra/latency-tracker && DOCKER_BUILDKIT=0 docker build -t nebula-rtracker:local .)
-    (cd infra/datagen_parallel && DOCKER_BUILDKIT=0 docker build -t nebula-datagen:local -f docker/Dockerfile .)
-    (cd bridge && DOCKER_BUILDKIT=0 docker build -t kafka-tcp-bridge:local .)
-    minikube image load nebula-rtracker:local
-    minikube image load nebula-datagen:local
-    minikube image load kafka-tcp-bridge:local
+    (cd infra/latency-tracker && DOCKER_BUILDKIT=0 docker build -t nebula-rtracker:local .) &
+    PID_RTRACKER=$!
+    (cd infra/datagen_parallel && DOCKER_BUILDKIT=0 docker build -t nebula-datagen:local -f docker/Dockerfile .) &
+    PID_DATAGEN=$!
+    (cd bridge && DOCKER_BUILDKIT=0 docker build -t kafka-tcp-bridge:local .) &
+    PID_BRIDGE=$!
+    BUILD_FAILED=false
+    for p in "$PID_RTRACKER" "$PID_DATAGEN" "$PID_BRIDGE"; do
+        wait "$p" || BUILD_FAILED=true
+    done
+    [ "$BUILD_FAILED" = true ] && { echo "ERROR: at least one docker build failed."; exit 1; }
+
+    minikube image load nebula-rtracker:local &
+    minikube image load nebula-datagen:local &
+    minikube image load kafka-tcp-bridge:local &
+    wait
 fi
 
-echo "Checking kafka-tcp-bridge..."
-if ! kubectl get statefulset kafka-tcp-bridge -n kafka >/dev/null 2>&1; then
-    kubectl apply -f k8s/KafkaTcpBridgeService.yaml
-    kubectl apply -f k8s/KafkaTcpBridge.yaml
-fi
-kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
-
-echo "Deploying rtracker-nebula..."
-# Restarted every iteration, deliberately -- rtracker opens its
-# spool_file/latency_output_file fresh on startup, so restarting is what
-# keeps each query's collected latency_output.log isolated to that query
-# instead of accumulating every query's data in one continuous file across
-# the whole 5-query series.
+# ---------------------------------------------------------------------------
+# Per-query preparation.
+#
+# Applied unconditionally, not behind an existence guard: with the guards in
+# place, edits to the manifests never reached a cluster that already had the
+# objects, so a probe or resource limit added to the YAML appeared to be in
+# effect while the cluster kept running the original spec.
+#
+# rtracker restart and the topic/bridge reset are mutually independent, so they
+# run concurrently instead of end-to-end (mirrors the flink harness).
+# ---------------------------------------------------------------------------
+echo "Deploying infrastructure..."
+# Service must exist before the Deployment or the worker crashes on a DNS
+# lookup of its own name (see README.md's Notes section).
+kubectl apply -f k8s/NebulaWorkerService.yaml
+kubectl apply -f k8s/NebulaWorkerDeployment.yaml
+kubectl apply -f k8s/NebulaCLIDeployment.yaml
+kubectl apply -f k8s/KafkaTcpBridgeService.yaml
+kubectl apply -f k8s/KafkaTcpBridge.yaml
 kubectl delete configmap/rtracker-config --ignore-not-found
+kubectl delete configmap/datagen-config --ignore-not-found
+kubectl apply -f k8s/NebulaDatagenConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaConfig.yaml
 kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
 kubectl apply -f k8s/RtrackerNebulaService.yaml
-kubectl rollout restart deployment/rtracker-nebula
-kubectl rollout status deployment/rtracker-nebula
 
-# kubectl rollout status only confirms pod readiness, not that
-# kube-proxy/iptables have finished wiring the Service's endpoint to the new
-# pod. Without this, a query submitted right after this restart can hit
-# "Connection refused" opening its sink -- observed for real on Q5, where
-# --skip-rollout also skipped the long Kafka-bridge restart that otherwise
-# happened to leave enough buffer time for the endpoint to become routable.
-echo "Waiting for rtracker-nebula Service endpoint..."
+kubectl rollout status deployment/nebula-worker --timeout=180s
+kubectl rollout status deployment/nebula-cli --timeout=120s
+if [ "${RESTART_WORKER_BETWEEN_QUERIES:-false}" = "true" ]; then
+    kubectl rollout restart deployment/nebula-worker
+    kubectl rollout status deployment/nebula-worker --timeout=180s
+fi
+
+(
+    kubectl rollout restart deployment/rtracker-nebula
+    kubectl rollout status deployment/rtracker-nebula --timeout=180s
+) > /tmp/nes-rtracker-restart.log 2>&1 &
+RTRACKER_PID=$!
+
+(
+    # Fresh topic per run so no records survive from the previous query.
+    # --timeout: the delete blocks on the Strimzi topic-operator finalizer, so
+    # without it a wedged entity-operator hangs the whole suite indefinitely.
+    kubectl delete kafkatopic "$KAFKA_TOPIC" -n kafka --ignore-not-found --timeout=120s
+    kubectl apply -f k8s/KafkaTopic.yaml
+    kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=120s
+
+    # The bridge's consumer.assign() runs once at process startup and does not
+    # survive the topic being deleted and recreated underneath it, so every
+    # replica has to re-subscribe. Deleting all pods at once (rather than
+    # `rollout restart`) is what makes this ~30s instead of ~6-8 minutes: a
+    # StatefulSet RollingUpdate walks pods strictly one at a time, and
+    # podManagementPolicy: Parallel does NOT change that — it governs creation
+    # and scaling only. A blocking delete is used deliberately; with
+    # --wait=false the readiness poll below can pass against the old pods.
+    kubectl delete pod -n kafka -l app=kafka-tcp-bridge
+    BRIDGE_REPLICAS=$(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.spec.replicas}')
+    for _ in $(seq 1 120); do
+        READY=$(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+        [ "${READY:-0}" = "$BRIDGE_REPLICAS" ] && break
+        sleep 2
+    done
+    [ "${READY:-0}" = "$BRIDGE_REPLICAS" ] || { echo "only ${READY:-0}/${BRIDGE_REPLICAS} bridge replicas Ready"; exit 1; }
+) > /tmp/nes-topic-reset.log 2>&1 &
+TOPIC_PID=$!
+
+wait "$RTRACKER_PID" || { echo "ERROR: rtracker restart failed:"; cat /tmp/nes-rtracker-restart.log; exit 1; }
+wait "$TOPIC_PID"    || { echo "ERROR: topic/bridge reset failed:"; cat /tmp/nes-topic-reset.log; exit 1; }
+
+# Barrier: exactly one rtracker pod must remain before the sink is allowed to
+# connect. The Deployment uses strategy Recreate, but a terminating pod can
+# still briefly back the Service, which would point the sink at a dying pod.
+for _ in $(seq 1 30); do
+    RTRACKER_PODS=$(kubectl get pod -l app=rtracker-nebula --no-headers 2>/dev/null | wc -l)
+    [ "$RTRACKER_PODS" = "1" ] && break
+    sleep 2
+done
+
+# kubectl rollout status only confirms pod readiness, not that kube-proxy has
+# finished wiring the Service endpoint. Without this a query submitted right
+# after the restart can hit "Connection refused" opening its sink.
 RTRACKER_EP=""
 for _ in $(seq 1 30); do
     RTRACKER_EP=$(kubectl get endpoints rtracker-nebula -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null)
     [ -n "$RTRACKER_EP" ] && break
     sleep 1
 done
-if [ -z "$RTRACKER_EP" ]; then
-    echo "WARNING: rtracker-nebula has no ready Service endpoint after 30s -- query sink connection may fail."
+[ -z "$RTRACKER_EP" ] && echo "WARNING: rtracker-nebula has no ready Service endpoint — the sink connection may fail."
+echo "rtracker restarted (pods: ${RTRACKER_PODS:-?}, endpoint ${RTRACKER_EP:-none}) and topic '$KAFKA_TOPIC' recreated empty."
+
+# Measurement-hygiene check: the Flink side of the thesis shares this cluster.
+CO_TENANTS=$(kubectl get pods -A --no-headers 2>/dev/null | grep -cE "luftdaten-job|flink-kubernetes-operator" || true)
+if [ "${CO_TENANTS:-0}" -gt 0 ]; then
+    echo "NOTE: $CO_TENANTS Flink-side pod(s) are running in this cluster during a NebulaStream measurement."
+    echo "      Recorded in run metadata as co_tenant_pods. Use run_all_queries.sh --isolate to scale them to zero."
 fi
 
-if [ "$SKIP_ROLLOUT" = true ]; then
-    echo "Skipping Kafka topic reset / bridge rollout restart (--skip-rollout)."
-else
-    echo "Restarting Kafka topic to clear the state of the queues..."
-    kubectl delete kafkatopic "$KAFKA_TOPIC" -n kafka --ignore-not-found
-    kubectl apply -f k8s/KafkaTopic.yaml
-    kubectl wait kafkatopic/"$KAFKA_TOPIC" -n kafka --for=condition=Ready --timeout=60s
+PREP_DONE_EPOCH=$(date +%s)
 
-    # The bridge's consumer.assign() runs exactly once at process startup and
-    # doesn't recover from the topic/partition disappearing and reappearing
-    # underneath it -- restart the StatefulSet so each replica re-subscribes
-    # against the freshly recreated topic. This is the slow step (each of the
-    # 8 replicas cycles sequentially, ~6-8 minutes total) -- --skip-rollout
-    # trades cross-run topic isolation for iteration speed.
-    echo "Restarting kafka-tcp-bridge against the fresh topic..."
-    kubectl rollout restart statefulset/kafka-tcp-bridge -n kafka
-    kubectl rollout status statefulset/kafka-tcp-bridge -n kafka --timeout=600s
-fi
-
-echo "Submitting query..."
+# ---------------------------------------------------------------------------
+# Deploy the query under test
+# ---------------------------------------------------------------------------
+echo "Submitting query $QUERY_FILE..."
 RAW_OUT=$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" start)
 echo "$RAW_OUT"
-# Docs show `{"query_id": "..."}` but the actual tt-tcp-sink build just prints
-# the bare id on its own line -- try JSON first (in case some build really
-# does emit it), then fall back to the last non-empty line of output.
+# Docs show `{"query_id": "..."}` but the tt-tcp-sink build prints the bare id
+# on its own line — try JSON first, then fall back to the last non-empty line.
 QUERY_ID=$(echo "$RAW_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["query_id"])' 2>/dev/null || true)
-if [ -z "$QUERY_ID" ]; then
-    QUERY_ID=$(echo "$RAW_OUT" | grep -oP '"query_id"\s*:\s*"\K[^"]+' || true)
-fi
-if [ -z "$QUERY_ID" ]; then
-    QUERY_ID=$(echo "$RAW_OUT" | awk 'NF{line=$0} END{print line}')
-fi
-if [ -z "$QUERY_ID" ]; then
-    echo "ERROR: could not parse query_id from nes-cli output above."
-    exit 1
-fi
+[ -z "$QUERY_ID" ] && QUERY_ID=$(echo "$RAW_OUT" | grep -oP '"query_id"\s*:\s*"\K[^"]+' || true)
+[ -z "$QUERY_ID" ] && QUERY_ID=$(echo "$RAW_OUT" | awk 'NF{line=$0} END{print line}')
+[ -z "$QUERY_ID" ] && { echo "ERROR: could not parse query_id from nes-cli output above."; exit 1; }
 echo "Query id: $QUERY_ID"
+QUERY_READY_EPOCH=$(date +%s)
 
-# No REST/CRD status to poll here (unlike Flink's FlinkDeployment) -- nes-cli
-# start is documented as synchronous from the CLI's point of view (it exits
-# once the worker has accepted the query, which then keeps running). Give it
-# a short fixed grace period before starting datagen.
+# nes-cli start is synchronous from the CLI's point of view (it exits once the
+# worker has accepted the query). Short grace period before load starts.
 sleep 5
 
 # Started now, before datagen, so the timeline captures the baseline (lag=0)
@@ -242,36 +447,236 @@ sleep 5
 start_timeline_logging
 start_resource_logging
 
+# ---------------------------------------------------------------------------
+# Load generation
+# ---------------------------------------------------------------------------
 echo "Starting datagen job..."
 kubectl delete job datagen-run --ignore-not-found
-kubectl apply -f k8s/NebulaDatagenJob.yaml
+kubectl apply -f "$DATAGEN_JOB_YAML"
+DATAGEN_APPLIED_EPOCH=$(date +%s)
 
-echo "Benchmark started."
-progress_bar "$SLEEP_SECONDS"
+echo "Waiting for the datagen pod to run..."
+DATAGEN_POD=""
+for _ in $(seq 1 120); do
+    DATAGEN_POD=$(kubectl get pod -l job-name=datagen-run -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    [ -n "$DATAGEN_POD" ] && [ "$(kubectl get pod "$DATAGEN_POD" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ] && break
+    sleep 1
+done
+[ -z "$DATAGEN_POD" ] && { echo "ERROR: datagen pod never appeared."; exit 1; }
+DATAGEN_RUNNING_EPOCH=$(date +%s)
+echo "datagen pod $DATAGEN_POD running after $((DATAGEN_RUNNING_EPOCH - DATAGEN_APPLIED_EPOCH))s."
+
+DATAGEN_IMAGE_ID=$(kubectl get pod "$DATAGEN_POD" -o jsonpath='{.status.containerStatuses[0].imageID}' 2>/dev/null || echo "unknown")
+
+# Stream the generator's log to disk from here on, rather than reading it once
+# at the end: the Job has ttlSecondsAfterFinished, so the pod is
+# garbage-collected shortly after generation stops — well before the observation
+# window closes — and a `kubectl logs` at the end captured nothing at all.
+DATAGEN_LOG="$BENCHMARK_TIMELINE_DIR/datagen_${TIMESTAMP}.log"
+kubectl logs -f "$DATAGEN_POD" --timestamps > "$DATAGEN_LOG" 2>/dev/null &
+DATAGEN_LOG_PID=$!
+
+# The generator loads the whole 3.8 GB CSV into memory BEFORE it emits anything,
+# and its own `duration` timer only starts after that. It also buffers stdout,
+# so the only reliable readiness signal is the topic's first record. Anchoring
+# the measurement window here (instead of at Job creation) is what makes the
+# observed window match the configured duration.
+echo "Waiting for the first record to reach Kafka (CSV load in progress)..."
+PRODUCTION_START_EPOCH=""
+for _ in $(seq 1 300); do
+    OFFS=$(topic_end_offsets)
+    if [ -n "$OFFS" ] && [ "$OFFS" -gt 0 ]; then
+        PRODUCTION_START_EPOCH=$(date +%s)
+        break
+    fi
+    sleep 2
+done
+if [ -z "$PRODUCTION_START_EPOCH" ]; then
+    echo "ERROR: no records were produced within 600s of the datagen pod starting."
+    kubectl logs "$DATAGEN_POD" --tail=40 2>/dev/null || true
+    exit 1
+fi
+DATAGEN_LOAD_SECONDS=$((PRODUCTION_START_EPOCH - DATAGEN_RUNNING_EPOCH))
+PRODUCTION_START_TIME=$(iso_now)
+echo "First record observed after ${DATAGEN_LOAD_SECONDS}s of CSV loading."
+echo "Measurement window: ${OBSERVE_SECONDS}s starting now."
+
+progress_bar "$OBSERVE_SECONDS"
+
+# ---------------------------------------------------------------------------
+# Drain: keep observing until the pipeline has stopped producing output, so the
+# post-burst recovery tail is in the data instead of being cut off mid-drain.
+#
+# The stop condition is measured directly from the growth of rtracker's latency
+# log. Two conditions that look equivalent are NOT usable:
+#   * consumer lag == 0 — it returns to zero during the generator's silent tail
+#     (see Preflight 2), so a lag-only gate would stop the run halfway through;
+#   * `kubectl wait --for=condition=complete job/datagen-run` — the Job only
+#     completes at duration + CSV-load, well after the last record is consumed.
+# Lag is still recorded, as a cross-check, but the log is what decides.
+# ---------------------------------------------------------------------------
+RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
+DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-240}
+LOG_STABLE_SECONDS=${LOG_STABLE_SECONDS:-45}
+echo "Waiting for output to stop (log stable for ${LOG_STABLE_SECONDS}s, timeout ${DRAIN_TIMEOUT}s)..."
+DRAIN_START=$(date +%s)
+DRAINED=false
+LAST_SIZE=-1
+STABLE_SINCE=$(date +%s)
+while [ $(( $(date +%s) - DRAIN_START )) -lt "$DRAIN_TIMEOUT" ]; do
+    SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s /app/latency-logs/latency_output.log 2>/dev/null || echo "$LAST_SIZE")
+    if [ "$SIZE" != "$LAST_SIZE" ]; then
+        LAST_SIZE="$SIZE"
+        STABLE_SINCE=$(date +%s)
+    elif [ $(( $(date +%s) - STABLE_SINCE )) -ge "$LOG_STABLE_SECONDS" ]; then
+        DRAINED=true
+        break
+    fi
+    sleep 5
+done
+DRAIN_SECONDS=$(( $(date +%s) - DRAIN_START ))
+if [ "$DRAINED" = true ]; then
+    echo "Output stopped; latency log stable at ${LAST_SIZE} bytes after ${DRAIN_SECONDS}s."
+else
+    echo "WARNING: output was still arriving when the ${DRAIN_TIMEOUT}s drain budget ran out —"
+    echo "         this run ends mid-drain and its latency tail is truncated."
+fi
+
+TOTAL_PRODUCED=$(topic_end_offsets)
+FINAL_LAG=$(consumer_lag)
 
 stop_timeline_logging
 stop_resource_logging
 
-echo "Collecting results..."
-# A results-collection hiccup on one query shouldn't take down the rest of a
-# 5-query run_all_jobs.sh series -- none of this block is allowed to trip
-# set -e and abort the run outright, only warn and move on to teardown.
-RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
-if ! kubectl cp "$RTRACKER_POD":/app/latency-logs/. ./latency-logs/; then
-    echo "WARNING: kubectl cp of latency logs failed -- skipping plot generation for this run."
+RUN_END_TIME=$(iso_now)
+RUN_END_EPOCH=$(date +%s)
+RUN_DURATION=$((RUN_END_EPOCH - RUN_START_EPOCH))
+MEASURED_WINDOW=$((RUN_END_EPOCH - PRODUCTION_START_EPOCH))
+echo "Run ended at: $RUN_END_TIME (epoch: $RUN_END_EPOCH)"
+echo "Wall clock total: ${RUN_DURATION}s | measured window: ${MEASURED_WINDOW}s | records produced: ${TOTAL_PRODUCED:-NA}"
+
+# ---------------------------------------------------------------------------
+# Collect results
+# ---------------------------------------------------------------------------
+echo "Collecting datagen log..."
+kill "$DATAGEN_LOG_PID" 2>/dev/null || true
+wait "$DATAGEN_LOG_PID" 2>/dev/null || true
+DATAGEN_LOG_PID=""
+if [ -s "$DATAGEN_LOG" ]; then
+    echo "  datagen log: $(wc -l < "$DATAGEN_LOG") lines"
+    grep -E "Schedule:|Accounting:|error|Error|LOST" "$DATAGEN_LOG" | tail -5 || true
 else
-    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-    if python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt; then
-        python3 ./latency-plotter.py --summary \
-            latency-logs/latency_output.log \
-            -o "plots/latency_plot_${TIMESTAMP}.png" || echo "WARNING: latency-plotter.py failed -- continuing without a plot for this run."
-    else
-        echo "WARNING: could not set up the plotting venv -- continuing without a plot for this run."
-    fi
+    echo "  WARNING: the datagen log is empty — the generator's own record counts are not available."
 fi
+
+echo "Collecting worker logs..."
+# Without these there is no way after the fact to tell whether a short latency
+# trace means the query stopped, the worker died, or the generator went quiet.
+kubectl logs deploy/nebula-worker --tail=-1 > "$BENCHMARK_TIMELINE_DIR/nebula-worker.log" 2>&1 || \
+    echo "  WARNING: could not capture nebula-worker logs."
+kubectl get pods -o wide > "$BENCHMARK_TIMELINE_DIR/pods_at_end.txt" 2>&1 || true
+kubectl get pods -n kafka -o wide >> "$BENCHMARK_TIMELINE_DIR/pods_at_end.txt" 2>&1 || true
+WORKER_RESTARTS=$(kubectl get pod -l "$WORKER_POD_LABEL" -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null || echo "null")
+
+echo "Collecting results..."
+# Only latency_output.log — timestamped_tuples.log is rtracker's internal spool
+# (~0.95x the size of the latency log) that nothing in this repo ever reads.
+kubectl cp "$RTRACKER_POD":/app/latency-logs/latency_output.log "$LATENCY_DIR/latency_output.log"
+
+PY=venv/bin/python3
+[ -x "$PY" ] || PY=python3
+
+"$PY" ./latency-plotter.py --summary \
+    "$LATENCY_DIR/latency_output.log" \
+    -o "$PLOTS_DIR/latency_plot_${TIMESTAMP}.png" || true
 
 echo "Stopping query..."
 kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" || true
+QUERY_ID=""
 kubectl delete job datagen-run --ignore-not-found
+
+# ---------------------------------------------------------------------------
+# Run metadata — everything needed to interpret or reproduce this run, in one
+# file, with the same field names the flink harness writes so the two can be
+# compared by the same tooling.
+# ---------------------------------------------------------------------------
+METADATA_DIR="${RUN_DIR:-.}/run_metadata"
+mkdir -p "$METADATA_DIR"
+METADATA_FILE="$METADATA_DIR/run_${TIMESTAMP}.json"
+
+GIT_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+GIT_DIRTY=$(test -n "$(git status --porcelain 2>/dev/null)" && echo true || echo false)
+cat > "$METADATA_FILE" << EOF
+{
+  "system": "nebulastream",
+  "timestamp": "$TIMESTAMP",
+  "query_file": "$QUERY_FILE",
+  "query_name": "$QUERY_NAME",
+  "git_commit": "$GIT_COMMIT",
+  "git_dirty": $GIT_DIRTY,
+  "datagen_image_id": "$DATAGEN_IMAGE_ID",
+
+  "start_time_utc": "$RUN_START_TIME",
+  "end_time_utc": "$RUN_END_TIME",
+  "start_epoch": $RUN_START_EPOCH,
+  "end_epoch": $RUN_END_EPOCH,
+  "wall_clock_seconds": $RUN_DURATION,
+
+  "setup_seconds": $((PREP_DONE_EPOCH - RUN_START_EPOCH)),
+  "query_start_seconds": $((QUERY_READY_EPOCH - PREP_DONE_EPOCH)),
+  "datagen_pod_start_seconds": $((DATAGEN_RUNNING_EPOCH - DATAGEN_APPLIED_EPOCH)),
+  "datagen_csv_load_seconds": $DATAGEN_LOAD_SECONDS,
+
+  "production_start_utc": "$PRODUCTION_START_TIME",
+  "production_start_epoch": $PRODUCTION_START_EPOCH,
+  "observe_seconds_requested": $OBSERVE_SECONDS,
+  "measured_window_seconds": $MEASURED_WINDOW,
+  "drain_seconds": $DRAIN_SECONDS,
+  "drained": $DRAINED,
+  "final_consumer_lag": ${FINAL_LAG:-null},
+  "nebula_worker_restart_count": ${WORKER_RESTARTS:-null},
+
+  "datagen": {
+    "data_rate_per_period": $DATAGEN_DATA_RATE,
+    "period_ms": $DATAGEN_PERIOD_MS,
+    "duration_seconds": $DATAGEN_DURATION,
+    "burst_fraction": ${DATAGEN_FRACTION:-null},
+    "burst_distribution": ${DATAGEN_DISTRIBUTION:-null},
+    "expected_records": $EXPECTED_RECORDS,
+    "records_produced": ${TOTAL_PRODUCED:-null},
+    "expected_silent_tail_seconds_per_period": ${SILENT_SECONDS:-null},
+    "dataset_rows": $DATASET_ROWS,
+    "dataset_wrapped": $( [ "$EXPECTED_RECORDS" -gt "$DATASET_ROWS" ] && echo true || echo false )
+  },
+
+  "kafka_topic": "$KAFKA_TOPIC",
+  "kafka_group_prefix": "$BRIDGE_GROUP_PREFIX",
+  "kafka_partitions": $(awk '/partitions:/ {print $2; exit}' k8s/KafkaTopic.yaml),
+  "bridge_replicas": $(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.spec.replicas}' 2>/dev/null || echo null),
+  "co_tenant_pods": ${CO_TENANTS:-0}
+}
+EOF
+echo "Metadata saved: $METADATA_FILE"
+
+# Loud, explicit reconciliation of intended vs delivered load. Without this a
+# run that produced fewer records than configured (flush timeout, QUEUE_FULL
+# drops, an activeDeadlineSeconds kill, an OOM) is indistinguishable from a
+# clean one in the stored artifacts.
+if [ -n "${TOTAL_PRODUCED:-}" ] && [ "$TOTAL_PRODUCED" -gt 0 ]; then
+    SHORTFALL_PCT=$(awk -v p="$TOTAL_PRODUCED" -v e="$EXPECTED_RECORDS" 'BEGIN{ if (e>0) printf "%.2f", 100*(e-p)/e; else print "0" }')
+    echo "Load delivered: $TOTAL_PRODUCED / $EXPECTED_RECORDS expected records (shortfall ${SHORTFALL_PCT}%)"
+    awk -v s="$SHORTFALL_PCT" 'BEGIN{ if (s > 1.0 || s < -1.0) exit 1 }' || \
+        echo "  !! WARNING: delivered record count deviates >1% from the configured schedule — treat this run's throughput numbers with care."
+else
+    echo "  !! WARNING: could not read the produced record count from Kafka."
+fi
+
+# Snapshot the exact configuration this run used, so a result directory is
+# self-describing and does not depend on the repo still being at that commit.
+CONFIG_SNAPSHOT="${RUN_DIR:-.}/config_snapshot"
+mkdir -p "$CONFIG_SNAPSHOT"
+cp "$DATAGEN_CONFIG_YAML" "$DATAGEN_JOB_YAML" \
+   k8s/KafkaTopic.yaml k8s/KafkaTcpBridge.yaml k8s/RtrackerNebulaConfig.yaml \
+   k8s/NebulaWorkerDeployment.yaml "queries/$QUERY_FILE" .env "$CONFIG_SNAPSHOT/" 2>/dev/null || true
 
 echo "Done."

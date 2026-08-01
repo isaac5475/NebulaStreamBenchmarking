@@ -24,8 +24,13 @@
 #   WORKER_POD_LABEL       label selector for the nebula-worker pod (e.g. "app=nebula-worker")
 
 start_timeline_logging() {
-    mkdir -p benchmark_timeline
-    TIMELINE_OUTPUT="benchmark_timeline/$(date +%Y%m%d_%H%M%S).csv"
+    # Honour BENCHMARK_TIMELINE_DIR so run.sh --run-dir puts every artifact of a
+    # run in that run's own directory. Same variable name and same timestamped
+    # filename as luftdaten-flink/utils/timeline_logging.sh, so a result
+    # directory from either system has the same shape.
+    local outdir="${BENCHMARK_TIMELINE_DIR:-benchmark_timeline}"
+    mkdir -p "$outdir"
+    TIMELINE_OUTPUT="$outdir/$(date +%Y%m%d_%H%M%S).csv"
     echo "timestamp,event_type,partition,current_offset,log_end_offset,lag,detail" > "$TIMELINE_OUTPUT"
 
     echo "Starting benchmark timeline logging -> $TIMELINE_OUTPUT"
