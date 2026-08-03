@@ -45,6 +45,14 @@ spec:
               value: /usr/local/bin/datagen_shared
             - name: DATAGEN_CONFIG
               value: /app/config/config.kafka.yaml
+            # Spreads the non-burst region of every period evenly instead of
+            # even_split()'s default (which, for this config, packs the whole
+            # non-burst share into the first few buckets and leaves the last
+            # ~120s of every 300s period completely silent). See
+            # spread_baseline_enabled() in datagen_batch_shared.cpp. Mirrors
+            # luftdaten-flink/k8s/DatagenJob.yaml.
+            - name: DATAGEN_SPREAD_BASELINE
+              value: "1"
           # Deliberately no resources block, matching the flink DatagenJob: the
           # generator must contend for the node identically under both systems.
           volumeMounts:
