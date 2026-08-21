@@ -56,14 +56,17 @@ from benchmark_analysis import (
 from pathlib import Path
 
 # Default pod groups for the resource panels. Each group is drawn as its own
-# line -- summing the worker together with the eight bridge replicas hides
-# which component is actually saturating.
+# line -- summing the worker together with any replicas hides which component
+# is actually saturating.
+#
+# kafka-tcp-bridge, rtracker-nebula and the kafka broker (my-cluster-*) are
+# deliberately excluded: they're infra/measurement scaffolding, not part of
+# the utilization we're characterizing. nebula-cli is included since it's a
+# Nebula-side instance.
 DEFAULT_POD_GROUPS = {
     "nebula-worker": "nebula-worker",
-    "kafka-tcp-bridge": "kafka-tcp-bridge",
-    "rtracker-nebula": "rtracker-nebula",
+    "nebula-cli": "nebula-cli",
     "datagen": "datagen",
-    "kafka broker": "my-cluster-",
 }
 
 
@@ -173,7 +176,7 @@ def main():
 
     lat = bucket_latency(trace, args.bucket_seconds, t0_ms)
 
-    panels = 3
+    panels = 4
     fig, axes = plt.subplots(panels, 1, figsize=(13, 3.1 * panels), sharex=True)
     fig.patch.set_facecolor("#ffffff")
 
@@ -185,7 +188,8 @@ def main():
     ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
     ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
     apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
-                     ylabel="Latency (ms)")
+                     ylabel="Latency (ms, log scale)")
+    ax.set_yscale("log")
     ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
 
     # --- Panel 2: Kafka consumer lag ---------------------------------------
@@ -209,9 +213,9 @@ def main():
     apply_plot_style(ax, title="Kafka consumer lag (kafka-tcp-bridge groups)",
                      ylabel="Messages behind")
 
-    # --- Panel 3: CPU and memory -------------------------------------------
+    # --- Panel 3: CPU --------------------------------------------------------
     # CPU and memory are separate measures on different scales, so they get
-    # their own panel rather than a second y-axis on one.
+    # their own panel each rather than a second y-axis on one.
     ax = axes[2]
     if not res.empty:
         for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
@@ -222,7 +226,23 @@ def main():
         ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
                 ha="center", color=INK_SECONDARY, fontsize=10)
     apply_plot_style(ax, title="CPU by component (summed over replicas)",
-                     xlabel="Seconds since datagen start", ylabel="CPU (millicores)")
+                     ylabel="CPU (millicores)")
+
+    # --- Panel 4: memory ----------------------------------------------------
+    # Same groups/scale as the CPU panel -- kept as its own panel (rather than
+    # a second y-axis on panel 3) since CPU and memory are different units,
+    # but folded into this one figure rather than a separate companion file.
+    ax = axes[3]
+    if not res.empty:
+        for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
+            ax.plot(secs(frame["ts"]), frame["mem_mi"],
+                    color=SERIES_COLORS[i % len(SERIES_COLORS)], linewidth=2, label=group)
+        ax.legend(frameon=False, fontsize=9, ncol=3, labelcolor=INK_SECONDARY)
+    else:
+        ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
+                ha="center", color=INK_SECONDARY, fontsize=10)
+    apply_plot_style(ax, title="Memory by component (summed over replicas)",
+                     xlabel="Seconds since datagen start", ylabel="Memory (MiB)")
 
     if window:
         for ax in axes:
@@ -240,24 +260,6 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
     fig.savefig(args.output, dpi=150, facecolor="#ffffff")
     print(f"wrote {args.output}")
-
-    # Memory/other panel as a companion file -- kept separate rather than
-    # squeezed onto the CPU axis.
-    if not res.empty:
-        mem_out = os.path.splitext(args.output)[0] + "_memory.png"
-        fig2, ax2 = plt.subplots(figsize=(13, 3.4))
-        fig2.patch.set_facecolor("#ffffff")
-        for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
-            ax2.plot(secs(frame["ts"]), frame["mem_mi"],
-                     color=SERIES_COLORS[i % len(SERIES_COLORS)], linewidth=2, label=group)
-        apply_plot_style(ax2, title=f"Memory by component — {short_label(run_dir.name)}",
-                         xlabel="Seconds since datagen start", ylabel="Memory (MiB)")
-        if window:
-            ax2.set_xlim(0, window)
-        ax2.legend(frameon=False, fontsize=9, ncol=3, labelcolor=INK_SECONDARY)
-        fig2.tight_layout()
-        fig2.savefig(mem_out, dpi=150, facecolor="#ffffff")
-        print(f"wrote {mem_out}")
 
 
 if __name__ == "__main__":
