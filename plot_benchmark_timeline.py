@@ -11,9 +11,15 @@ a latency series that simply stops means the pipeline went quiet.
 CPU and memory are drawn PER POD, not summed per component. With three workers
 each filtering its own sensors, the whole point is whether they carry equal
 load: summing them into one "nebula-worker" line hides exactly the skew the
-figure exists to show. Each generator is drawn in its worker's colour but
-dashed, since instance i's generator feeds worker i and the pair is best read
-together.
+figure exists to show.
+
+Only the system under test is plotted -- the workers and the CLI. The load
+generators and the latency tracker are benchmark apparatus: they exist to
+create and measure the load, so their resource use characterises the harness
+rather than NebulaStream, and putting them on the same axis invites reading
+harness cost as system cost. They also dominate the scale (a generator holds
+its whole CSV partition in memory, ~2 GB, several times a worker's footprint),
+which compresses the very worker differences the figure is for.
 
 The Kafka consumer-lag panel is gone along with Kafka itself: the generators now
 feed the workers over plain TCP, so there is no broker to ask and no lag series
@@ -72,14 +78,16 @@ from pathlib import Path
 # pod is still present in resource CSVs on this cluster (the old Deployment was
 # deliberately left running), so this is not hypothetical.
 WORKER_RE = re.compile(r"^nebula-worker-(\d+)-[a-z0-9]+-[a-z0-9]+$")
-DATAGEN_RE = re.compile(r"^nebula-datagen-run-(\d+)-[a-z0-9]+$")
 CLI_RE = re.compile(r"^nebula-cli-[a-z0-9]+-[a-z0-9]+$")
 
-# rtracker-nebula and the kafka-namespace pods are deliberately excluded: they
-# are measurement scaffolding, not the system under test. (rtracker is
-# nonetheless a real bottleneck in this setup -- it serialises every sink write
-# through one mutex -- so if you are investigating tail latency rather than
-# worker utilisation, add it here on purpose.)
+# nebula-datagen-run-*, rtracker-nebula and the kafka-namespace pods are
+# deliberately excluded: they are benchmark apparatus, not the system under
+# test. The generators in particular would dominate the memory axis -- each
+# holds its entire CSV partition resident, around 2 GB against a worker's few
+# hundred MB -- and flatten the worker curves this figure exists to compare.
+# (rtracker is nonetheless a real bottleneck here, serialising every sink write
+# through one mutex, so add it deliberately if you are chasing tail latency
+# rather than worker utilisation.)
 
 
 def classify(pod):
@@ -88,9 +96,6 @@ def classify(pod):
     m = WORKER_RE.match(pod)
     if m:
         return f"worker-{int(m.group(1))}"
-    m = DATAGEN_RE.match(pod)
-    if m:
-        return f"datagen-{int(m.group(1))}"
     if CLI_RE.match(pod):
         return "cli"
     return None
@@ -99,29 +104,22 @@ def classify(pod):
 def series_style(label):
     """(colour, linestyle, linewidth, z-order) for a series label.
 
-    Generators share their worker's colour and are dashed, so instance i's
-    generator and worker read as a pair. cli gets its own colour.
-
     Line WIDTH descends with the instance number, and later instances are drawn
     on top. When the instances are balanced -- which is the goal of the
-    sensor-partitioned split, and what the first version of this figure showed
-    -- their curves coincide exactly, and equal-width lines mean only the last
-    one drawn is visible. A reader then cannot tell a perfectly balanced run
-    from one where two workers are missing entirely. Descending widths make
-    every coincident series legible as a band.
+    sensor-partitioned split -- their curves coincide exactly, and equal-width
+    lines mean only the last one drawn is visible. A reader then cannot tell a
+    perfectly balanced run from one where two workers are missing entirely.
+    Descending widths make every coincident series legible as a band.
     """
     if label.startswith("worker-"):
         idx = int(label.split("-")[1]) - 1
         return SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx, 3 + idx
-    if label.startswith("datagen-"):
-        idx = int(label.split("-")[1]) - 1
-        return SERIES_COLORS[idx % len(SERIES_COLORS)], "--", 2.6 - 0.7 * idx, 1 + idx
     return INK_SECONDARY, "-", 2.0, 10
 
 
 def sort_key(label):
-    """workers first, then cli, then generators; numerically within a kind."""
-    kind = {"worker": 0, "cli": 1, "datagen": 2}.get(label.split("-")[0], 3)
+    """workers first, then cli; numerically within a kind."""
+    kind = {"worker": 0, "cli": 1}.get(label.split("-")[0], 2)
     num = int(label.split("-")[1]) if "-" in label and label.split("-")[1].isdigit() else 0
     return (kind, num)
 
@@ -145,7 +143,7 @@ def load_resources(path):
     # how a renamed Deployment would quietly disappear from every figure.
     unmatched = sorted({
         p for p in df.loc[df["series"].isna(), "pod"].astype(str).unique()
-        if p.startswith(("nebula-worker", "nebula-datagen", "nebula-cli"))
+        if p.startswith(("nebula-worker", "nebula-cli"))
     })
 
     df = df.dropna(subset=["series", "ts"])
@@ -261,11 +259,11 @@ def main():
     # not share a scale.
     handles, labels = draw_resource_panel(
         axes[1], res, "cpu_m",
-        "CPU per pod (workers solid, their generators dashed; width descends with instance)",
+        "CPU per pod (system under test only; line width descends with worker number)",
         "CPU (millicores)")
     draw_resource_panel(
         axes[2], res, "mem_mi",
-        "Memory per pod (workers solid, their generators dashed)",
+        "Memory per pod (system under test only)",
         "Memory (MiB)", xlabel="Seconds since first sink record")
 
     if window:
