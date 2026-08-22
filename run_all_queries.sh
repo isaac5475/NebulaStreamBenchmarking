@@ -59,9 +59,15 @@ DATAGEN_CONFIG_YAML="$SCRIPT_DIR/k8s/NebulaDatagenConfig.yaml"
 # that were measured at the HALF rate — a 2x error that took reconstructing
 # Kafka offsets to catch.)
 # ---------------------------------------------------------------------------
+# Reads the config-1.yaml block. The ConfigMap holds one block per generator
+# instance (config-1/2/3.yaml), all required to be identical apart from
+# data_source.file, and run.sh fails the run if they ever diverge. Matching the
+# old single "config.yaml:" key silently produced EMPTY values here, so the
+# suite label and SUITE_MANIFEST.md recorded a load the run never received --
+# exactly the provenance failure the label derivation exists to prevent.
 dg() { awk -v key="$1" '
-    /config\.yaml:/ {inblock=1; next}
-    /^  [a-z._]+\.yaml:/  {if (inblock) exit}
+    /^  config-1\.yaml:/ {inblock=1; next}
+    /^  [A-Za-z0-9._-]+\.yaml:/ {if (inblock) exit}
     inblock && $1 == key":" {gsub(/#.*/,"",$2); print $2+0; exit}
 ' "$DATAGEN_CONFIG_YAML"; }
 

@@ -195,7 +195,7 @@ DATAGEN_DATA_RATE_TOTAL=$((DATAGEN_DATA_RATE * INSTANCES))
 
 echo "============================================================"
 echo "Query: $QUERY_NAME"
-echo "Topology      : $INSTANCES generators -> $INSTANCES workers, $INSTANCES independent queries (partitioned by sensor_id)"
+echo "Topology      : $INSTANCES generators -> $INSTANCES workers, one distributed query (UNION, partitioned by sensor_id)"
 echo "Datagen schedule (from $DATAGEN_CONFIG_YAML, config-1.yaml):"
 echo "  data_rate     : $DATAGEN_DATA_RATE records per period per instance"
 echo "                  ($DATAGEN_DATA_RATE_TOTAL total across $INSTANCES instances)"
