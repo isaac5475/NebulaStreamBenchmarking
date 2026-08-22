@@ -289,6 +289,9 @@ cleanup() {
         kubectl exec deploy/nebula-cli -- nes-cli \
             -t "${QUERY_FILES_REMOTE[$idx]}" stop "${QUERY_IDS[$idx]}" >/dev/null 2>&1 || true
     done
+    for pid in ${PATTERN_PLOT_PID:-} ${PATTERN_PORTFWD_PID:-}; do
+        kill "$pid" 2>/dev/null || true
+    done
     kubectl delete job -l "$DATAGEN_POD_LABEL" --ignore-not-found >/dev/null 2>&1 || true
     exit "$rc"
 }
@@ -585,7 +588,12 @@ DATAGEN_LOGS=()
 for i in $(seq 1 "$INSTANCES"); do
     LOG="$BENCHMARK_TIMELINE_DIR/datagen_${i}_${TIMESTAMP}.log"
     DATAGEN_LOGS+=("$LOG")
-    kubectl logs -f "${DATAGEN_PODS[$((i - 1))]}" --timestamps > "$LOG" 2>/dev/null &
+    # 200>&- : do NOT let this outlive run.sh holding the flock. Every child
+    # inherits fd 200 (the lockfile) unless it is closed explicitly, and an
+    # orphan that keeps it open makes every FUTURE run abort with "another
+    # instance of run.sh is already running" even though none is. Observed with
+    # the pattern-capture port-forward below, which wedged a whole suite.
+    kubectl logs -f "${DATAGEN_PODS[$((i - 1))]}" --timestamps > "$LOG" 2>/dev/null 200>&- &
     DATAGEN_LOG_PIDS="$DATAGEN_LOG_PIDS $!"
 done
 
@@ -771,8 +779,10 @@ if [ -n "$PLOT_PATTERN_OUT" ]; then
     PATTERN_PY=venv/bin/python3; [ -x "$PATTERN_PY" ] || PATTERN_PY=python3
 
     for attempt in 1 2 3 4 5; do
+        # 200>&- : see the note on the datagen log streamers. This is the
+        # process that was actually caught holding the lock after its run died.
         kubectl port-forward "svc/nebula-datagen-${PATTERN_INSTANCE}" "${PATTERN_LOCAL_PORT}:9090" \
-            > /tmp/nes-pattern-portforward.log 2>&1 &
+            > /tmp/nes-pattern-portforward.log 2>&1 200>&- &
         PATTERN_PORTFWD_PID=$!
         sleep 2
 

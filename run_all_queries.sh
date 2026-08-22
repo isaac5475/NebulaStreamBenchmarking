@@ -10,6 +10,7 @@
 # Usage:
 #   ./run_all_queries.sh [--sleep SECONDS] [--skip-build] [--config-name TAG]
 #                        [--isolate] [--queries Q1,Q3] [--allow-dirty]
+#                        [--no-pattern]
 #
 # Examples:
 #   ./run_all_queries.sh --config-name "half_15m1_nes"
@@ -29,6 +30,7 @@ CUSTOM_SLEEP=""
 SKIP_BUILD=false
 ISOLATE=false
 ALLOW_DIRTY=false
+NO_PATTERN=false
 CONFIG_NAME=""
 QUERY_FILTER=""
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         --isolate)      ISOLATE=true; shift ;;
         --queries)      QUERY_FILTER="$2"; shift 2 ;;
         --allow-dirty)  ALLOW_DIRTY=true; shift ;;
+        --no-pattern)   NO_PATTERN=true; shift ;;
         *)
             echo "Unknown option: $1"
             echo "Usage: ./run_all_queries.sh [--sleep SECONDS] [--skip-build] [--config-name TAG] [--isolate] [--queries Q1,Q3] [--allow-dirty]"
@@ -183,7 +186,14 @@ for QUERY_NAME in "${QUERIES[@]}"; do
         # is captured once here rather than once per query, straight into the
         # suite root (not a per-query directory) since it describes the whole
         # suite's load, not any single query's run. Mirrors the flink harness.
-        RUN_ARGS+=(--plot-pattern-out "$RESULTS_DIR/burst_pattern.png")
+        # The capture is NOT free any more. Under Kafka it read a TCP broadcast
+        # nothing else consumed; now the worker reads that same stream, so the
+        # capture adds a second client to the generator's SharedClientHub and
+        # every batch is serialised and sent twice -- on instance
+        # PATTERN_INSTANCE only, i.e. it introduces skew between the instances.
+        # Default keeps the flink harness's behaviour; --no-pattern opts out for
+        # suites whose throughput numbers matter.
+        [ "$NO_PATTERN" = false ] && RUN_ARGS+=(--plot-pattern-out "$RESULTS_DIR/burst_pattern.png")
     else
         RUN_ARGS+=(--skip-build --skip-infra)
     fi
