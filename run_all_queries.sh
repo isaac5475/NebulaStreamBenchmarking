@@ -51,7 +51,6 @@ done
 source .env
 
 DATAGEN_CONFIG_YAML="$SCRIPT_DIR/k8s/NebulaDatagenConfig.yaml"
-TOPIC_YAML="$SCRIPT_DIR/k8s/KafkaTopic.yaml"
 
 # ---------------------------------------------------------------------------
 # Derive a self-describing default label from the configuration that will
@@ -61,7 +60,7 @@ TOPIC_YAML="$SCRIPT_DIR/k8s/KafkaTopic.yaml"
 # Kafka offsets to catch.)
 # ---------------------------------------------------------------------------
 dg() { awk -v key="$1" '
-    /config\.kafka\.yaml:/ {inblock=1; next}
+    /config\.yaml:/ {inblock=1; next}
     /^  [a-z._]+\.yaml:/  {if (inblock) exit}
     inblock && $1 == key":" {gsub(/#.*/,"",$2); print $2+0; exit}
 ' "$DATAGEN_CONFIG_YAML"; }
@@ -69,11 +68,9 @@ dg() { awk -v key="$1" '
 DATA_RATE=$(dg data_rate)
 PERIOD_MS=$(dg period)
 DURATION=$(dg duration)
-PARTITIONS=$(awk '/partitions:/ {print $2; exit}' "$TOPIC_YAML")
-BRIDGE_REPLICAS=$(awk '/^  replicas:/ {print $2; exit}' "$SCRIPT_DIR/k8s/KafkaTcpBridge.yaml")
 
 if [ -z "$CONFIG_NAME" ]; then
-    CONFIG_NAME="nes_datarate_${DATA_RATE}_period_${PERIOD_MS}_duration_${DURATION}_kafka_${PARTITIONS}p"
+    CONFIG_NAME="nes_datarate_${DATA_RATE}_period_${PERIOD_MS}_duration_${DURATION}_tcp"
     echo "No --config-name given; derived from the live configuration: $CONFIG_NAME"
 fi
 
@@ -117,7 +114,6 @@ echo "============================================================"
 echo "Label        : $CONFIG_NAME"
 echo "Queries      : ${#QUERIES[@]}"
 echo "Load         : data_rate=$DATA_RATE/period, period=${PERIOD_MS}ms, duration=${DURATION}s"
-echo "Kafka parts  : $PARTITIONS   bridge replicas: ${BRIDGE_REPLICAS:-?}"
 echo "Commit       : ${GIT_COMMIT:0:12} (dirty: $GIT_DIRTY)"
 echo "Results      : $RESULTS_DIR"
 [ -n "$CUSTOM_SLEEP" ] && echo "Window       : ${CUSTOM_SLEEP}s (overridden)" || echo "Window       : datagen duration + drain margin (derived by run.sh)"
@@ -252,7 +248,6 @@ MANIFEST="$RESULTS_DIR/SUITE_MANIFEST.md"
     echo "- wall clock: ${SUITE_SECONDS}s"
     echo "- git commit: $GIT_COMMIT (dirty: $GIT_DIRTY)"
     echo "- datagen: data_rate=$DATA_RATE per ${PERIOD_MS}ms period, duration=${DURATION}s"
-    echo "- kafka partitions: $PARTITIONS (bridge replicas: ${BRIDGE_REPLICAS:-?})"
     echo "- Flink isolated: $ISOLATE"
     echo "- host: $(hostname)"
     [ -s "$RESULTS_DIR/burst_pattern.png" ] && echo "- burst pattern: burst_pattern.png (same load pattern for every query above)"

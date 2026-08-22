@@ -1,16 +1,86 @@
+# k8s/NebulaWorkerService.yaml
+# Three per-instance Services, one per nebula-worker Deployment.
+#
+# HEADLESS (clusterIP: None) deliberately. A distributed query needs every
+# worker's data plane to be individually addressable by the other workers, and
+# a normal ClusterIP Service cannot provide that:
+#   * it load-balances, so "nebula-worker-2:9090" could land on any pod backing
+#     it -- fine for a single replica, but it also means the address a worker
+#     binds and the address peers dial are different things;
+#   * `nes-single-node-worker --data_address=<host>:<port>` takes a real
+#     {Hostname}:{PORT}, and a ClusterIP is not a local interface, so a worker
+#     cannot bind its own Service name.
+# With clusterIP: None the name resolves straight to the pod IP, so the same
+# string works as a bind target, as a peer-dial target, and as the
+# `data_address` written in a query topology. It also removes the port
+# remapping the old single-worker Service did (8090 -> 9090): headless
+# Services do not proxy, so the port here IS the container port.
+#
+# Port 9090 was never actually reachable in the single-worker setup -- nothing
+# ever bound it, because a one-worker query has no inter-worker exchange. It is
+# load-bearing now: workers 2 and 3 stream their tuples to worker 1 over it.
 apiVersion: v1
 kind: Service
 metadata:
-  name: nebula-worker
+  name: nebula-worker-1
+  labels:
+    app: nebula-worker
+    instance: "1"
 spec:
+  clusterIP: None
   selector:
     app: nebula-worker
+    instance: "1"
   ports:
     - port: 8080
-      name: cli
+      name: grpc
       targetPort: 8080
       protocol: TCP
-    - port: 8090
+    - port: 9090
+      name: data
+      targetPort: 9090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-worker-2
+  labels:
+    app: nebula-worker
+    instance: "2"
+spec:
+  clusterIP: None
+  selector:
+    app: nebula-worker
+    instance: "2"
+  ports:
+    - port: 8080
+      name: grpc
+      targetPort: 8080
+      protocol: TCP
+    - port: 9090
+      name: data
+      targetPort: 9090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-worker-3
+  labels:
+    app: nebula-worker
+    instance: "3"
+spec:
+  clusterIP: None
+  selector:
+    app: nebula-worker
+    instance: "3"
+  ports:
+    - port: 8080
+      name: grpc
+      targetPort: 8080
+      protocol: TCP
+    - port: 9090
       name: data
       targetPort: 9090
       protocol: TCP

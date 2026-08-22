@@ -22,12 +22,16 @@
 # Optional variables (set before calling start_resource_logging):
 #   RESOURCE_POLL_INTERVAL   seconds between snapshots (default 5)
 #   RESOURCE_EXEC_TIMEOUT    seconds before `kubectl top` is given up on (default 3)
-#   RESOURCE_NAMESPACES      space-separated namespaces to poll (default "default kafka")
+#   RESOURCE_NAMESPACES      space-separated namespaces to poll (default "default")
+#
+# The "kafka" namespace is no longer polled by default: this setup has no
+# Kafka, and the only pods left in that namespace on a shared cluster belong to
+# someone else's work, which does not belong in these results.
 
 start_resource_logging() {
     local poll_interval="${RESOURCE_POLL_INTERVAL:-5}"
     local exec_timeout="${RESOURCE_EXEC_TIMEOUT:-3}"
-    local namespaces="${RESOURCE_NAMESPACES:-default kafka}"
+    local namespaces="${RESOURCE_NAMESPACES:-default}"
 
     # See the note in utils/timeline_logging.sh: honour BENCHMARK_TIMELINE_DIR
     # so a --run-dir run keeps all of its artifacts together. Same variable and

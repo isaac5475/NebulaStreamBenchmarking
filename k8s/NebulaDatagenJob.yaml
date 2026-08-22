@@ -1,28 +1,43 @@
 # k8s/NebulaDatagenJob.yaml
-# Adapted from luftdaten-flink/k8s/DatagenJob.yaml. Writes the SPS30 dataset
-# into the "bid-nebula" Kafka topic, which the kafka-tcp-bridge StatefulSet
-# then re-serves to NES as 8 per-partition TCP sources.
+# Three generator Jobs, one per NES worker. Each mounts its own key out of
+# nebula-datagen-config and therefore reads its own third of the dataset
+# (see NebulaDatagenConfig.yaml for how the split is produced).
 #
-# Named nebula-datagen-run (not datagen-run) deliberately: the Flink-side repo
-# uses the same Job name, ConfigMap name, and Kafka topic name in the same
-# namespace/cluster, and running both harnesses around the same time caused
-# `kubectl apply`/`delete` from one side to race and clobber the other's Job
-# and pod (one side's benchmark would silently attach to the other's datagen
-# pod/image). All three names are namespaced with "nebula" here to make that
-# structurally impossible instead of relying on timing.
+# Named nebula-datagen-run-N (not datagen-run-N) deliberately: the Flink-side
+# repo uses the same Job name and ConfigMap name in the same namespace/cluster,
+# and running both harnesses around the same time caused `kubectl apply`/`delete`
+# from one side to race and clobber the other's Job and pod (one side's
+# benchmark would silently attach to the other's datagen pod/image). The names
+# are namespaced with "nebula" here to make that structurally impossible
+# instead of relying on timing.
+#
+# DATAGEN_BIN must be /usr/local/bin/datagen_shared, NOT /usr/local/bin/datagen.
+# They are two different programs (CMakeLists.txt): `datagen` is built from
+# datagen_batch_new.cpp, `datagen_shared` from datagen_batch_shared.cpp.
+# "shared" refers to the SharedClientHub -- one generator thread broadcasting to
+# every connected client -- not to Kafka. Only datagen_batch_shared.cpp has
+#   * spread_baseline_enabled(), so DATAGEN_SPREAD_BASELINE is silently ignored
+#     by the other binary;
+#   * the `hub.client_count() == 0 -> go idle` wait, so the generator does not
+#     burn schedule while no query is attached;
+#   * run_shared_generator()'s continuous period loop.
+# Running plain `datagen` here made DATAGEN_SPREAD_BASELINE a no-op and its
+# per-client burst handler closed the connection after its schedule: a 600s run
+# delivered exactly 180s of data, twice, with a byte-identical record count.
+# luftdaten-flink/k8s/DatagenJob.yaml uses datagen_shared too -- keep them equal.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: nebula-datagen-run
+  name: nebula-datagen-run-1
   labels:
     app: nebula-datagen
+    instance: "1"
 spec:
-  # Kept identical to luftdaten-flink/k8s/DatagenJob.yaml.
-  # duration (600s in NebulaDatagenConfig) + CSV load + librdkafka flush, with
-  # margin. The generator's own `duration` timer starts AFTER it has parsed the
-  # 3.77 GB / 30.2M-row CSV into memory (measured: 9s warm page cache,
-  # considerably more cold), so 660s left only ~50s of margin; 780s makes a
-  # cold-cache load safe.
+  # duration (600s in NebulaDatagenConfig) + CSV load, with margin. The
+  # generator's own `duration` timer starts AFTER it has parsed its CSV into
+  # memory. Each instance now loads ~1.26 GB instead of the full 3.77 GB, so
+  # the load phase is roughly a third of what it was, but the deadline is kept
+  # at 780s so a cold page cache is still safe.
   activeDeadlineSeconds: 780
   backoffLimit: 0
   # 600, not 60: the harness streams the generator log while it runs, but a
@@ -32,6 +47,7 @@ spec:
     metadata:
       labels:
         app: nebula-datagen
+        instance: "1"
     spec:
       restartPolicy: Never
       containers:
@@ -44,17 +60,143 @@ spec:
             - name: DATAGEN_BIN
               value: /usr/local/bin/datagen_shared
             - name: DATAGEN_CONFIG
-              value: /app/config/config.kafka.yaml
+              value: /app/config/config-1.yaml
             # Spreads the non-burst region of every period evenly instead of
-            # even_split()'s default (which, for this config, packs the whole
-            # non-burst share into the first few buckets and leaves the last
-            # ~120s of every 300s period completely silent). See
-            # spread_baseline_enabled() in datagen_batch_shared.cpp. Mirrors
-            # luftdaten-flink/k8s/DatagenJob.yaml.
+            # even_split()'s default, which packs the whole non-burst share into
+            # the first few buckets and leaves the last ~120s of every 300s
+            # period completely silent. See spread_baseline_enabled() in
+            # datagen_batch_shared.cpp. Mirrors luftdaten-flink/k8s/DatagenJob.yaml
+            # -- these two env blocks are a known silent-drift point and must be
+            # diffed against each other, not assumed identical.
+            #
+            # It is not merely a workload-shape knob here, it is load-bearing:
+            # without it the silent tail starves the NES TCP source, which hits
+            # EAGAIN ("Resource temporarily unavailable" in fillBuffer), tears
+            # down the connection (the generator then logs "write: Broken pipe"),
+            # and delivers nothing for the rest of the run. Measured: a 600s run
+            # produced output for only ~170s.
             - name: DATAGEN_SPREAD_BASELINE
               value: "1"
           # Deliberately no resources block, matching the flink DatagenJob: the
           # generator must contend for the node identically under both systems.
+          volumeMounts:
+            - mountPath: /app/config/
+              name: config
+            - mountPath: /app/data
+              name: data
+      volumes:
+        - name: config
+          configMap:
+            name: nebula-datagen-config
+        - name: data
+          hostPath:
+            path: /home/docker/dataset/
+            type: DirectoryOrCreate
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nebula-datagen-run-2
+  labels:
+    app: nebula-datagen
+    instance: "2"
+spec:
+  activeDeadlineSeconds: 780
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: nebula-datagen
+        instance: "2"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: datagen
+          image: nebula-datagen:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9090
+          env:
+            - name: DATAGEN_BIN
+              value: /usr/local/bin/datagen_shared
+            - name: DATAGEN_CONFIG
+              value: /app/config/config-2.yaml
+            # Spreads the non-burst region of every period evenly instead of
+            # even_split()'s default, which packs the whole non-burst share into
+            # the first few buckets and leaves the last ~120s of every 300s
+            # period completely silent. See spread_baseline_enabled() in
+            # datagen_batch_shared.cpp. Mirrors luftdaten-flink/k8s/DatagenJob.yaml
+            # -- these two env blocks are a known silent-drift point and must be
+            # diffed against each other, not assumed identical.
+            #
+            # It is not merely a workload-shape knob here, it is load-bearing:
+            # without it the silent tail starves the NES TCP source, which hits
+            # EAGAIN ("Resource temporarily unavailable" in fillBuffer), tears
+            # down the connection (the generator then logs "write: Broken pipe"),
+            # and delivers nothing for the rest of the run. Measured: a 600s run
+            # produced output for only ~170s.
+            - name: DATAGEN_SPREAD_BASELINE
+              value: "1"
+          volumeMounts:
+            - mountPath: /app/config/
+              name: config
+            - mountPath: /app/data
+              name: data
+      volumes:
+        - name: config
+          configMap:
+            name: nebula-datagen-config
+        - name: data
+          hostPath:
+            path: /home/docker/dataset/
+            type: DirectoryOrCreate
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nebula-datagen-run-3
+  labels:
+    app: nebula-datagen
+    instance: "3"
+spec:
+  activeDeadlineSeconds: 780
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: nebula-datagen
+        instance: "3"
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: datagen
+          image: nebula-datagen:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9090
+          env:
+            - name: DATAGEN_BIN
+              value: /usr/local/bin/datagen_shared
+            - name: DATAGEN_CONFIG
+              value: /app/config/config-3.yaml
+            # Spreads the non-burst region of every period evenly instead of
+            # even_split()'s default, which packs the whole non-burst share into
+            # the first few buckets and leaves the last ~120s of every 300s
+            # period completely silent. See spread_baseline_enabled() in
+            # datagen_batch_shared.cpp. Mirrors luftdaten-flink/k8s/DatagenJob.yaml
+            # -- these two env blocks are a known silent-drift point and must be
+            # diffed against each other, not assumed identical.
+            #
+            # It is not merely a workload-shape knob here, it is load-bearing:
+            # without it the silent tail starves the NES TCP source, which hits
+            # EAGAIN ("Resource temporarily unavailable" in fillBuffer), tears
+            # down the connection (the generator then logs "write: Broken pipe"),
+            # and delivers nothing for the rest of the run. Measured: a 600s run
+            # produced output for only ~170s.
+            - name: DATAGEN_SPREAD_BASELINE
+              value: "1"
           volumeMounts:
             - mountPath: /app/config/
               name: config

@@ -1,21 +1,78 @@
+# k8s/NebulaWorkerDeployment.yaml
+# Three NES workers, one per datagen instance.
+#
+# Shape of the distributed query (verified with `nes-cli ... dump`, see
+# queries/Q1AQIHazardLevelStatelessFilterSPS30.yaml):
+#   worker-2: SOURCE -> network sink ----\
+#   worker-3: SOURCE -> network sink -----> worker-1: UnionWith -> SELECTION
+#   worker-1: SOURCE ---------------------/            -> PROJECTION -> SINK
+# so worker-1 is the sink worker and the only one that talks to rtracker.
+#
+# Each Deployment keeps the single-worker sizing (4 CPU / 4096Mi). The node has
+# 48 CPU and ~1.5 TiB, so 3x that is not a capacity problem.
+#
+# --data_address is REQUIRED here and was absent before: with one worker there
+# is no inter-worker exchange, so nothing ever bound the data plane (a
+# /proc/net/tcp on the old pod showed 8080 listening and nothing else).
+#
+# Its value MUST be byte-for-byte the same string the query topology puts in
+# that worker's `data_address:`. This is not a style preference, it is the
+# difference between a working query and a crash. Measured on this cluster:
+#
+#   worker --data_address=<pod IP>:9090, topology says nebula-worker-N:9090
+#     -> `nes-cli start` fails with RESOURCE_EXHAUSTED (the real error does not
+#        even fit in gRPC trailing metadata: "received metadata size exceeds
+#        soft limit (15437 vs. 8192)"), worker-1 logs "Receiver server has not
+#        been initialized yet", and BOTH upstream workers die with SIGSEGV
+#        (exit 139). Reproduced deterministically.
+#   worker --data_address=nebula-worker-N:9090, topology identical
+#     -> query starts, no restarts.
+#
+# So the name is used, not the pod IP. That reintroduces the self-DNS problem
+# the pod IP was chosen to dodge: binding to its own Service name at boot, the
+# worker panics with
+#   Failed to bind control socket to nes://nebula-worker-N:9090:
+#   "Could not resolve host. DNS Lookup failed: Temporary failure in name
+#    resolution"
+# because a headless Service publishes a pod's A record only once the pod is an
+# endpoint, which is slightly after the container starts. Hence the wait loop
+# below -- it blocks until the worker can resolve its own name, then execs.
+# It fails loudly after 60s instead of falling back to a pod IP, because a
+# silent fallback would reintroduce the address mismatch and the SIGSEGV above.
+#
+# strategy: Recreate, not the default RollingUpdate: the headless Service
+# resolves to every matching pod, so a rollout that briefly runs two pods would
+# make "nebula-worker-N" ambiguous and peers could dial the terminating one.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: nebula-worker
+  name: nebula-worker-1
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: nebula-worker
+      instance: "1"
   template:
     metadata:
       labels:
         app: nebula-worker
+        instance: "1"
     spec:
       containers:
         - name: nebula-worker
           image: nebulastream/worker:tt-tcp-sink
-          args: ["--grpc=0.0.0.0:8080"]
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              for i in $(seq 1 60); do
+                getent hosts nebula-worker-1 >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "FATAL: own DNS name nebula-worker-1 never resolved"; exit 1; }
+                sleep 1
+              done
+              exec nes-single-node-worker --grpc=0.0.0.0:8080 --data_address=nebula-worker-1:9090
           tty: true
           stdin: true
           resources:
@@ -35,7 +92,6 @@ spec:
               name: output
             - mountPath: /state
               name: state
-
       volumes:
         - name: queries
           hostPath:
@@ -49,5 +105,129 @@ spec:
           hostPath:
             path: /home/docker/state/
             type: DirectoryOrCreate
-
-
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nebula-worker-2
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: nebula-worker
+      instance: "2"
+  template:
+    metadata:
+      labels:
+        app: nebula-worker
+        instance: "2"
+    spec:
+      containers:
+        - name: nebula-worker
+          image: nebulastream/worker:tt-tcp-sink
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              for i in $(seq 1 60); do
+                getent hosts nebula-worker-2 >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "FATAL: own DNS name nebula-worker-2 never resolved"; exit 1; }
+                sleep 1
+              done
+              exec nes-single-node-worker --grpc=0.0.0.0:8080 --data_address=nebula-worker-2:9090
+          tty: true
+          stdin: true
+          resources:
+            requests:
+              memory: "4096Mi"
+              cpu: "4"
+            limits:
+              memory: "4096Mi"
+              cpu: "4"
+          ports:
+            - containerPort: 9090
+            - containerPort: 8080
+          volumeMounts:
+            - mountPath: /catalog/
+              name: queries
+            - mountPath: /output
+              name: output
+            - mountPath: /state
+              name: state
+      volumes:
+        - name: queries
+          hostPath:
+            path: /home/docker/queries/
+            type: DirectoryOrCreate
+        - name: output
+          hostPath:
+            path: /home/docker/output/
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /home/docker/state/
+            type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nebula-worker-3
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: nebula-worker
+      instance: "3"
+  template:
+    metadata:
+      labels:
+        app: nebula-worker
+        instance: "3"
+    spec:
+      containers:
+        - name: nebula-worker
+          image: nebulastream/worker:tt-tcp-sink
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              for i in $(seq 1 60); do
+                getent hosts nebula-worker-3 >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "FATAL: own DNS name nebula-worker-3 never resolved"; exit 1; }
+                sleep 1
+              done
+              exec nes-single-node-worker --grpc=0.0.0.0:8080 --data_address=nebula-worker-3:9090
+          tty: true
+          stdin: true
+          resources:
+            requests:
+              memory: "4096Mi"
+              cpu: "4"
+            limits:
+              memory: "4096Mi"
+              cpu: "4"
+          ports:
+            - containerPort: 9090
+            - containerPort: 8080
+          volumeMounts:
+            - mountPath: /catalog/
+              name: queries
+            - mountPath: /output
+              name: output
+            - mountPath: /state
+              name: state
+      volumes:
+        - name: queries
+          hostPath:
+            path: /home/docker/queries/
+            type: DirectoryOrCreate
+        - name: output
+          hostPath:
+            path: /home/docker/output/
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /home/docker/state/
+            type: DirectoryOrCreate

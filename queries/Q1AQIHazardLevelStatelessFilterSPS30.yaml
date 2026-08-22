@@ -1,179 +1,235 @@
-# Filters the tuples from SPS30_SOURCE that have at least 'moderate' (>= 150) AQI
-
+# Q1 — AQI hazard-level filter, distributed across all workers.
+#
+# ONE query spanning N workers, linked with `downstream:`. Every worker filters
+# its OWN sensors; worker-1 additionally hosts the union and the sink.
+#
+# Placement, as reported by `nes-cli -t <this file> dump`:
+#   worker-2: SOURCE(SPS30_SOURCE_2) -> SELECTION -> PROJECTION -> SINK(1) --\
+#   worker-3: SOURCE(SPS30_SOURCE_3) -> SELECTION -> PROJECTION -> SINK(2) ---\
+#   worker-1: SOURCE(SPS30_SOURCE_1) -> SELECTION -> PROJECTION -------------->
+#             UnionWith -> SINK(RESULTS) -> rtracker
+#
+# WHY N LOGICAL SOURCES AND AN EXPLICIT UNION
+# The obvious formulation -- ONE logical source with N physical sources -- does
+# NOT distribute the filter, and cannot be made to. NES expands a logical source
+# via LogicalSourceExpansionRule and inserts UnionWith DIRECTLY ABOVE the
+# expanded sources, leaving the SELECTION above the union. A union can only be
+# placed where all of its inputs converge (the sink worker), so every operator
+# above it lands there too:
+#     worker-2/3: SOURCE -> network sink        (no filtering whatsoever)
+#     worker-1:   SOURCE -> UnionWith -> SELECTION -> PROJECTION -> SINK
+# and this build has no predicate-pushdown rule to move the SELECTION back below
+# the union (nor any placement strategy other than BottomUpPlacement) -- both
+# verified against the nes-cli binary. Writing the UNION out by hand puts the
+# per-branch filters BELOW the union in the submitted plan, which is the one
+# thing bottom-up placement can then push onto the individual workers.
+#
+# The filter keeps ~24% of rows, so this also cuts inter-worker traffic roughly
+# 4x: workers 2 and 3 ship filtered tuples instead of everything they read.
+#
+# CORRECTNESS
+# Each branch reads a generator serving a disjoint set of SENSORS
+# (utils/split_dataset.sh partitions by sensor_id). For this stateless filter
+# any partitioning would do, but for the windowed queries the partition key must
+# equal the grouping key -- see that script. The union then merges disjoint key
+# sets and the result equals the single-worker result exactly.
+#
+# The sink schema fields are UNQUALIFIED (sensor_id, not SPS30_SOURCE$sensor_id):
+# the union's output schema drops the source qualifier, and a qualified name here
+# fails with "The schema of the sink must be equal to the schema of the input
+# operator".
+#
+# Adding a worker means adding a logical source, a physical source, a UNION
+# branch and a workers entry -- all four, or placement silently changes shape.
 query: |
-  SELECT sensor_id, p1, p2, datagenTimestamp
-   FROM SPS30_SOURCE
-   WHERE FLOOR(p1) >= FLOAT64(55) OR FLOOR(p2 * FLOAT64(10)) / FLOAT64(10) >= FLOAT64(12.1)
-  INTO RESULTS
-
+  SELECT sensor_id, p1, p2, datagenTimestamp FROM SPS30_SOURCE_1 WHERE FLOOR(p1) >= FLOAT64(55) OR FLOOR(p2 * FLOAT64(10)) / FLOAT64(10) >= FLOAT64(12.1) UNION
+  SELECT sensor_id, p1, p2, datagenTimestamp FROM SPS30_SOURCE_2 WHERE FLOOR(p1) >= FLOAT64(55) OR FLOOR(p2 * FLOAT64(10)) / FLOAT64(10) >= FLOAT64(12.1) UNION
+  SELECT sensor_id, p1, p2, datagenTimestamp FROM SPS30_SOURCE_3 WHERE FLOOR(p1) >= FLOAT64(55) OR FLOOR(p2 * FLOAT64(10)) / FLOAT64(10) >= FLOAT64(12.1) INTO RESULTS
 sinks:
-  - name: RESULTS
-    host: nebula-worker:8080
-    schema:
-      - name: SPS30_SOURCE$sensor_id
-        type: UINT32
-      - name: SPS30_SOURCE$p1
-        type: FLOAT64
-      - name: SPS30_SOURCE$p2
-        type: FLOAT64
-      - name: SPS30_SOURCE$datagenTimestamp
-        type: UINT64
-
-    type: TCP
-    config:
-      socket_host: rtracker-nebula
-      socket_port: 9000
-      output_format: CSV
-    parser_config:
-      quote_strings: false
-
+- name: RESULTS
+  host: nebula-worker-1:8080
+  schema:
+  - name: sensor_id
+    type: UINT32
+  - name: p1
+    type: FLOAT64
+  - name: p2
+    type: FLOAT64
+  - name: datagenTimestamp
+    type: UINT64
+  type: TCP
+  config:
+    socket_host: rtracker-nebula
+    socket_port: 9000
+    output_format: CSV
+  parser_config:
+    quote_strings: false
 logical:
-  - name: SPS30_SOURCE
-    schema:
-      - name: sensor_id
-        type: UINT32
-      - name: sensor_type
-        type: VARSIZED
-      - name: location
-        type: UINT32
-      - name: lat
-        type: FLOAT64
-      - name: lon
-        type: FLOAT64
-      - name: timestamp
-        type: VARSIZED
-      - name: p1
-        type: FLOAT64
-      - name: p4
-        type: FLOAT64
-      - name: p2
-        type: FLOAT64
-      - name: p0
-        type: FLOAT64
-      - name: n10
-        type: FLOAT64
-      - name: n4
-        type: FLOAT64
-      - name: n25
-        type: FLOAT64
-      - name: n1
-        type: FLOAT64
-      - name: n05
-        type: FLOAT64
-      - name: ts
-        type: FLOAT64
-      - name: timestampParsed
-        type: UINT64
-      - name: datagenTimestamp
-        type: UINT64
-
+- name: SPS30_SOURCE_1
+  schema:
+  - name: sensor_id
+    type: UINT32
+  - name: sensor_type
+    type: VARSIZED
+  - name: location
+    type: UINT32
+  - name: lat
+    type: FLOAT64
+  - name: lon
+    type: FLOAT64
+  - name: timestamp
+    type: VARSIZED
+  - name: p1
+    type: FLOAT64
+  - name: p4
+    type: FLOAT64
+  - name: p2
+    type: FLOAT64
+  - name: p0
+    type: FLOAT64
+  - name: n10
+    type: FLOAT64
+  - name: n4
+    type: FLOAT64
+  - name: n25
+    type: FLOAT64
+  - name: n1
+    type: FLOAT64
+  - name: n05
+    type: FLOAT64
+  - name: ts
+    type: FLOAT64
+  - name: timestampParsed
+    type: UINT64
+  - name: datagenTimestamp
+    type: UINT64
+- name: SPS30_SOURCE_2
+  schema:
+  - name: sensor_id
+    type: UINT32
+  - name: sensor_type
+    type: VARSIZED
+  - name: location
+    type: UINT32
+  - name: lat
+    type: FLOAT64
+  - name: lon
+    type: FLOAT64
+  - name: timestamp
+    type: VARSIZED
+  - name: p1
+    type: FLOAT64
+  - name: p4
+    type: FLOAT64
+  - name: p2
+    type: FLOAT64
+  - name: p0
+    type: FLOAT64
+  - name: n10
+    type: FLOAT64
+  - name: n4
+    type: FLOAT64
+  - name: n25
+    type: FLOAT64
+  - name: n1
+    type: FLOAT64
+  - name: n05
+    type: FLOAT64
+  - name: ts
+    type: FLOAT64
+  - name: timestampParsed
+    type: UINT64
+  - name: datagenTimestamp
+    type: UINT64
+- name: SPS30_SOURCE_3
+  schema:
+  - name: sensor_id
+    type: UINT32
+  - name: sensor_type
+    type: VARSIZED
+  - name: location
+    type: UINT32
+  - name: lat
+    type: FLOAT64
+  - name: lon
+    type: FLOAT64
+  - name: timestamp
+    type: VARSIZED
+  - name: p1
+    type: FLOAT64
+  - name: p4
+    type: FLOAT64
+  - name: p2
+    type: FLOAT64
+  - name: p0
+    type: FLOAT64
+  - name: n10
+    type: FLOAT64
+  - name: n4
+    type: FLOAT64
+  - name: n25
+    type: FLOAT64
+  - name: n1
+    type: FLOAT64
+  - name: n05
+    type: FLOAT64
+  - name: ts
+    type: FLOAT64
+  - name: timestampParsed
+    type: UINT64
+  - name: datagenTimestamp
+    type: UINT64
 physical:
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-0.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-1.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-2.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-3.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-4.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-5.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-6.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-  - logical: SPS30_SOURCE
-    host: nebula-worker:8080
-    type: TCP
-    parser_config:
-      type: CSV
-      fieldDelimiter: ","
-      tupleDelimiter: "\n"
-    source_config:
-      socket_host: kafka-tcp-bridge-7.kafka-tcp-bridge.kafka.svc.cluster.local
-      socket_port: 9100
-      socket_buffer_size: 65536
-      flush_interval_ms: 100
-      connect_timeout_seconds: 60
-
+- logical: SPS30_SOURCE_1
+  host: nebula-worker-1:8080
+  type: TCP
+  parser_config:
+    type: CSV
+    fieldDelimiter: ','
+    tupleDelimiter: "\n"
+  source_config:
+    socket_host: nebula-datagen-1
+    socket_port: 9090
+    socket_buffer_size: 65536
+    flush_interval_ms: 100
+    connect_timeout_seconds: 60
+- logical: SPS30_SOURCE_2
+  host: nebula-worker-2:8080
+  type: TCP
+  parser_config:
+    type: CSV
+    fieldDelimiter: ','
+    tupleDelimiter: "\n"
+  source_config:
+    socket_host: nebula-datagen-2
+    socket_port: 9090
+    socket_buffer_size: 65536
+    flush_interval_ms: 100
+    connect_timeout_seconds: 60
+- logical: SPS30_SOURCE_3
+  host: nebula-worker-3:8080
+  type: TCP
+  parser_config:
+    type: CSV
+    fieldDelimiter: ','
+    tupleDelimiter: "\n"
+  source_config:
+    socket_host: nebula-datagen-3
+    socket_port: 9090
+    socket_buffer_size: 65536
+    flush_interval_ms: 100
+    connect_timeout_seconds: 60
 workers:
-  - host: nebula-worker:8080
-    data_address: nebula-worker:8090
-    max_operators: 10000
+- host: nebula-worker-1:8080
+  data_address: nebula-worker-1:9090
+  max_operators: 10000
+- host: nebula-worker-2:8080
+  data_address: nebula-worker-2:9090
+  max_operators: 10000
+  downstream:
+  - nebula-worker-1:8080
+- host: nebula-worker-3:8080
+  data_address: nebula-worker-3:9090
+  max_operators: 10000
+  downstream:
+  - nebula-worker-1:8080

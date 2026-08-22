@@ -1,33 +1,57 @@
 # k8s/NebulaDatagenConfig.yaml
 #
-# The config.kafka.yaml key below is kept IDENTICAL to
-# luftdaten-flink/k8s/DatagenConfig.yaml, EXCEPT kafka.topic (see below).
-# Both systems are driven by the same generator binary
-# (infra/datagen_parallel, same submodule commit), so any OTHER difference
-# here makes the Flink-vs-NebulaStream comparison meaningless. Change every
-# other field in the two files together or not at all.
+# Three independent generator instances, one per NES worker. Each serves its
+# own TCP stream; nothing is shared between them and there is no Kafka.
 #
-# Only the config.kafka.yaml key is carried over; the flink ConfigMap also
-# holds config.mqtt.yaml and config.yaml, which neither Job mounts.
+# Each instance reads a DIFFERENT set of SENSORS. The generator has no
+# stride/offset support (read_csv() in datagen_batch_shared.cpp reads the whole
+# file), so the partitioning is done ahead of time by utils/split_dataset.sh,
+# which assigns whole sensors to parts, largest sensor first into the
+# least-full part:
+#   data_0.csv -> instance 1 -> nebula-worker-1
+#   data_1.csv -> instance 2 -> nebula-worker-2
+#   data_2.csv -> instance 3 -> nebula-worker-3
+# Doing it this way keeps infra/datagen_parallel untouched. That submodule is
+# pinned to the same commit by luftdaten-flink, so patching it for the NES side
+# would silently change the Flink side's generator too.
 #
-# Schedule characteristics implied by these values (both harnesses print them
-# as preflight output, and both record them in run metadata):
-#   expected records = data_rate * duration*1000/period = 30,265,012
-#   dataset rows     = 30,265,013 -> the run stops just short of wrapping the
-#                      CSV. Wrapping would send event time ~2 years backwards
-#                      mid-run and every windowed query would drop the rest.
-#   silent tail      = 1 - distribution - (1 - fraction) = 0.4 of every period
-#                    = 120s of every 300s period generates no records at all.
-#                      That is the generator's own schedule, not truncation --
-#                      it is why a 600s run's data ends well before 600s.
+# Partitioning is by sensor_id because every stateful query groups by sensor_id
+# (see utils/split_dataset.sh). Each worker therefore holds every reading of its
+# own sensors and computes complete, correct windows for them with no
+# cross-worker merge.
+#
+# WHY data_rate IS 5,040,000 AND NOT 5,044,168
+# Sensor partitions cannot be exactly equal. Measured on this dataset the
+# greedy assignment yields 10,088,356 / 10,088,328 / 10,088,328 rows -- balanced
+# to within 28 rows, but the smallest part is 10,088,328. At the old rate each
+# instance emitted 5,044,168 * (600s/300s) = 10,088,336 records, which is 8 MORE
+# than the smallest part holds, so that instance would WRAP its file: event time
+# jumps ~2 years backwards mid-run and every windowed result after that point is
+# silently wrong.
+#   5,040,000 * 2 = 10,080,000 emitted, 8,328 rows (0.08%) of headroom.
+# Total load is 6 * 5,040,000 = 30,240,000 vs the dataset's 30,265,012 rows, so
+# this run applies 99.92% of the single-worker baseline's load -- a difference
+# that must be quoted when comparing against it, not assumed to be zero.
+#
+# Schedule characteristics implied by these values:
+#   per instance : data_rate * duration*1000/period = 5,040,000 * 2
+#                = 10,080,000 records against a >= 10,088,328-row part
+#   silent tail  : none, because DATAGEN_SPREAD_BASELINE=1 is set in
+#                  NebulaDatagenJob.yaml. Without it, even_split() leaves 120s
+#                  of every 300s period empty, which starves the NES TCP source
+#                  until it drops the connection.
+#
+# The three blocks below MUST stay identical apart from data_source.file: they
+# are one logical load split three ways, so a difference in rate or schedule
+# between instances would show up as skew in the results, not as load.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: nebula-datagen-config
   namespace: default
 data:
-  config.kafka.yaml: |
-    data_rate: 15132506   ## 1/2 size of dataset for 2021/22
+  config-1.yaml: |
+    data_rate: 5040000   ## sized to the smallest sensor-partition, see header
     period: 300000  ## 1/2 of duration (5 mins)
     chunk_size: 1900000
 
@@ -38,7 +62,7 @@ data:
 
     data_source:
       type: "csv"
-      file: "data/data.csv"
+      file: "data/data_0.csv"
 
     duration: 600 ##  10 mins
     host: "0.0.0.0"
@@ -52,23 +76,73 @@ data:
       topic: "bid"
 
     kafka:
-      enabled: true
-      brokers: "my-cluster-kafka-bootstrap.kafka.svc:9092"
-      # Deliberately NOT "bid": luftdaten-flink's own DatagenConfig.yaml
-      # publishes to that exact topic name too, and running both harnesses
-      # around the same time caused one side's topic delete+recreate to race
-      # the other's, and both sides' producers to write into (and consumers to
-      # read from) a topic neither of them actually owned. Topic name has no
-      # effect on the generated schedule/pattern, so this does not affect
-      # comparability -- see the file-level note above.
-      topic: "bid-nebula"
-      properties:
-        compression.type: "lz4"
-        linger.ms: "5"
-        batch.size: "1048576"
-        acks: "1"
-        queue.buffering.max.messages: "5000000"
-        queue.buffering.max.kbytes: "2097152"
+      enabled: false
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true
+
+  config-2.yaml: |
+    data_rate: 5040000   ## sized to the smallest sensor-partition, see header
+    period: 300000  ## 1/2 of duration (5 mins)
+    chunk_size: 1900000
+
+    pattern:
+        - type: burst
+        - fraction: 0.7
+        - distribution: 0.3
+
+    data_source:
+      type: "csv"
+      file: "data/data_1.csv"
+
+    duration: 600 ##  10 mins
+    host: "0.0.0.0"
+    ports:
+      - 9090
+
+    mqtt:
+      enabled: false
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+    kafka:
+      enabled: false
+
+    zipf:
+      period_ms: 1000
+      s: 1.4
+      stochastic: true
+
+  config-3.yaml: |
+    data_rate: 5040000   ## sized to the smallest sensor-partition, see header
+    period: 300000  ## 1/2 of duration (5 mins)
+    chunk_size: 1900000
+
+    pattern:
+        - type: burst
+        - fraction: 0.7
+        - distribution: 0.3
+
+    data_source:
+      type: "csv"
+      file: "data/data_2.csv"
+
+    duration: 600 ##  10 mins
+    host: "0.0.0.0"
+    ports:
+      - 9090
+
+    mqtt:
+      enabled: false
+      host: "mosquitto"
+      port: 1883
+      topic: "bid"
+
+    kafka:
+      enabled: false
 
     zipf:
       period_ms: 1000

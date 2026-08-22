@@ -1,16 +1,57 @@
 # k8s/NebulaDatagenService.yaml
-# Adapted from luftdaten-flink/k8s/DatagenService.yaml, renamed to match
-# NebulaDatagenJob.yaml's own naming (see that file's header comment for why
-# every datagen-related resource here is namespaced "nebula"). Exposes the
-# generator's TCP broadcast port so patternTest_timeseries.py can capture the
-# burst pattern as actually produced, independent of the Kafka publish path.
+# One Service per generator instance, so each NES worker can dial its own
+# generator by name (nebula-datagen-N:9090) instead of getting whichever pod a
+# shared Service happened to pick. A single Service selecting app=nebula-datagen
+# would round-robin across all three and destroy the 1:1 worker/generator
+# pairing this setup exists to create.
+#
+# The instance-1 Service doubles as the capture point for
+# --plot-pattern-out: patternTest_timeseries.py connects to it and records the
+# burst pattern as actually produced. All three instances run the identical
+# schedule (see NebulaDatagenConfig.yaml), so one is representative.
 apiVersion: v1
 kind: Service
 metadata:
-  name: nebula-datagen
+  name: nebula-datagen-1
+  labels:
+    app: nebula-datagen
+    instance: "1"
 spec:
   selector:
     app: nebula-datagen
+    instance: "1"
+  ports:
+    - port: 9090
+      targetPort: 9090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-datagen-2
+  labels:
+    app: nebula-datagen
+    instance: "2"
+spec:
+  selector:
+    app: nebula-datagen
+    instance: "2"
+  ports:
+    - port: 9090
+      targetPort: 9090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nebula-datagen-3
+  labels:
+    app: nebula-datagen
+    instance: "3"
+spec:
+  selector:
+    app: nebula-datagen
+    instance: "3"
   ports:
     - port: 9090
       targetPort: 9090
