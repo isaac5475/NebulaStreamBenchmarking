@@ -102,8 +102,8 @@ def main():
               "window.\n")
 
     # --- Load accounting --------------------------------------------------
-    # Reconciles what the generator was asked for against what Kafka actually
-    # received, plus whether the pipeline finished draining. A run that lost
+    # Reconciles what the generator was asked for against what reached the sink,
+    # plus whether the pipeline finished draining. A run that lost
     # records or ended mid-drain is otherwise indistinguishable from a clean one.
     if any(r.metadata.get("datagen") for r in runs):
         print("## Load delivered\n")

@@ -215,7 +215,7 @@ class QueryRun:
 
     @property
     def measured_window_seconds(self) -> float:
-        """Wall-clock seconds from the first Kafka record to the end of drain."""
+        """Wall-clock seconds from the first record at the sink to the end of drain."""
         return float(self.metadata.get("measured_window_seconds") or 0)
 
     @property
@@ -356,7 +356,12 @@ def find_resources_csv(query_dir: Path):
 
 
 def find_kafka_lag_csv(query_dir: Path):
-    """kafka_lag.csv is the current name; older runs used <timestamp>.csv."""
+    """kafka_lag.csv is the current name; older runs used <timestamp>.csv.
+
+    Retained only for ARCHIVED runs: the current topology has no Kafka, so runs
+    recorded after that change contain no lag series and nothing in the plotting
+    path calls this any more.
+    """
     direct = query_dir / "kafka_lag.csv"
     if direct.exists():
         return direct
