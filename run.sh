@@ -682,7 +682,30 @@ WORKER_RESTARTS=$(kubectl get pod -l "$WORKER_POD_LABEL" -o jsonpath='{.items[0]
 echo "Collecting results..."
 # Only latency_output.log — timestamped_tuples.log is rtracker's internal spool
 # (~0.95x the size of the latency log) that nothing in this repo ever reads.
-kubectl cp "$RTRACKER_POD":/app/latency-logs/latency_output.log "$LATENCY_DIR/latency_output.log"
+# kubectl cp defaults to --retries=0, so ONE interrupted tar stream ends the
+# copy with "Dropping out copy after 0 retries" -- and it leaves a TRUNCATED
+# file behind. Q3 of the 20260827 suite lost its tail that way: 982,670,848 of
+# 991,230,038 bytes, the missing 8.6 MB being the end of the measurement
+# window. Nothing recovers it, because the next query's rtracker restart
+# replaces the pod that holds the source.
+#
+# So: retry, and then PROVE the copy is complete instead of trusting the exit
+# status. The size is read before and after the copy; output has been stable
+# for the drain window by this point, so the two normally agree, and accepting
+# either bound keeps a still-growing file from failing the run spuriously.
+LATENCY_REMOTE=/app/latency-logs/latency_output.log
+REMOTE_BYTES_BEFORE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE" 2>/dev/null || echo "")
+kubectl cp --retries=5 "$RTRACKER_POD":"$LATENCY_REMOTE" "$LATENCY_DIR/latency_output.log"
+REMOTE_BYTES_AFTER=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE" 2>/dev/null || echo "")
+LOCAL_BYTES=$(stat -c %s "$LATENCY_DIR/latency_output.log" 2>/dev/null || echo 0)
+if [ -n "$REMOTE_BYTES_AFTER" ] \
+   && [ "$LOCAL_BYTES" != "$REMOTE_BYTES_AFTER" ] \
+   && [ "$LOCAL_BYTES" != "${REMOTE_BYTES_BEFORE:-$REMOTE_BYTES_AFTER}" ]; then
+    echo "ERROR: latency log copied short — $LOCAL_BYTES bytes of $REMOTE_BYTES_AFTER."
+    echo "       Records are missing from the END of the measurement window, and the"
+    echo "       pod-side copy does not survive the next query's rtracker restart."
+    exit 1
+fi
 
 PY=venv/bin/python3
 [ -x "$PY" ] || PY=python3
