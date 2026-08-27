@@ -11,7 +11,9 @@ a latency series that simply stops means the pipeline went quiet.
 CPU and memory are drawn PER POD, not summed per component. With three workers
 each filtering its own sensors, the whole point is whether they carry equal
 load: summing them into one "nebula-worker" line hides exactly the skew the
-figure exists to show.
+figure exists to show. Balanced workers make that hard to draw: their curves
+coincide, so each series carries a distinct marker at a staggered offset (see
+series_style/marker_every) and every coincident line stays countable.
 
 Only the system under test is plotted -- the workers and the CLI. The load
 generators and the latency tracker are benchmark apparatus: they exist to
@@ -80,6 +82,17 @@ from pathlib import Path
 WORKER_RE = re.compile(r"^nebula-worker-(\d+)-[a-z0-9]+-[a-z0-9]+$")
 CLI_RE = re.compile(r"^nebula-cli-[a-z0-9]+-[a-z0-9]+$")
 
+# Marker shapes for the per-pod resource panels, one per worker instance. Shape
+# is the cue that survives what colour and width do not: exported greyscale, a
+# reader with colour-vision deficiency, and -- the case this figure keeps hitting
+# -- perfectly balanced workers whose curves sit on top of one another.
+WORKER_MARKERS = ["o", "s", "^", "D", "v"]
+CLI_MARKER = "x"
+
+# Roughly how many markers each series gets across a panel. Enough to follow a
+# line through a crossing, few enough that the markers do not become the line.
+MARKERS_PER_SERIES = 14
+
 # nebula-datagen-run-*, rtracker-nebula and the kafka-namespace pods are
 # deliberately excluded: they are benchmark apparatus, not the system under
 # test. The generators in particular would dominate the memory axis -- each
@@ -102,7 +115,7 @@ def classify(pod):
 
 
 def series_style(label):
-    """(colour, linestyle, linewidth, z-order) for a series label.
+    """(colour, linestyle, linewidth, z-order, marker) for a series label.
 
     Line WIDTH descends with the instance number, and later instances are drawn
     on top. When the instances are balanced -- which is the goal of the
@@ -110,11 +123,33 @@ def series_style(label):
     lines mean only the last one drawn is visible. A reader then cannot tell a
     perfectly balanced run from one where two workers are missing entirely.
     Descending widths make every coincident series legible as a band.
+
+    Width alone stops working once the curves are *exactly* coincident for a
+    long stretch: the band is then a single fat line with no way to count what
+    is in it. The MARKER carries that information -- each series gets its own
+    shape at its own offset along x (see marker_every), so an overlap reads as
+    an alternating run of circles, squares and triangles rather than as one
+    line.
     """
     if label.startswith("worker-"):
         idx = int(label.split("-")[1]) - 1
-        return SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx, 3 + idx
-    return INK_SECONDARY, "-", 2.0, 10
+        return (SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx,
+                3 + idx, WORKER_MARKERS[idx % len(WORKER_MARKERS)])
+    return INK_SECONDARY, "-", 2.0, 10, CLI_MARKER
+
+
+def marker_every(points, position, total):
+    """`markevery` for series `position` of `total`, over `points` samples.
+
+    Every series shares one stride so the markers stay evenly spaced, but each
+    starts at a different offset within that stride. Coincident curves therefore
+    never place their markers on the same sample: the shapes interleave along
+    the shared line instead of stacking into an unreadable blob at one point.
+    """
+    if points <= 0:
+        return None
+    stride = max(total, round(points / MARKERS_PER_SERIES))
+    return (position * stride // max(total, 1)) % stride, stride
 
 
 def sort_key(label):
@@ -177,12 +212,17 @@ def draw_resource_panel(ax, res, column, title, ylabel, xlabel=None):
         apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
         return [], []
     handles, labels = [], []
-    for label, frame in sorted(res.groupby("series"), key=lambda kv: sort_key(kv[0])):
-        colour, style, width, z = series_style(label)
+    groups = sorted(res.groupby("series"), key=lambda kv: sort_key(kv[0]))
+    for position, (label, frame) in enumerate(groups):
+        colour, style, width, z, marker = series_style(label)
         frame = frame.sort_values("ts")
         line, = ax.plot(frame["secs"], frame[column], color=colour, linestyle=style,
                         linewidth=width, label=label, zorder=z,
-                        alpha=1.0 if style == "-" else 0.85)
+                        alpha=1.0 if style == "-" else 0.85,
+                        marker=marker, markersize=6.0,
+                        markevery=marker_every(len(frame), position, len(groups)),
+                        markeredgecolor="#ffffff", markeredgewidth=0.9,
+                        markerfacecolor=colour)
         handles.append(line)
         labels.append(label)
     apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
@@ -259,7 +299,7 @@ def main():
     # not share a scale.
     handles, labels = draw_resource_panel(
         axes[1], res, "cpu_m",
-        "CPU per pod (system under test only; line width descends with worker number)",
+        "CPU per pod (system under test only; one marker shape per pod, line width descends with worker number)",
         "CPU (millicores)")
     draw_resource_panel(
         axes[2], res, "mem_mi",
