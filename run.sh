@@ -236,6 +236,9 @@ cleanup() {
     stop_timeline_logging >/dev/null 2>&1 || true
     stop_resource_logging >/dev/null 2>&1 || true
     [ -n "${DATAGEN_LOG_PID:-}" ] && kill "$DATAGEN_LOG_PID" 2>/dev/null
+    for pid in ${PATTERN_PLOT_PID:-} ${PATTERN_PORTFWD_PID:-}; do
+        kill "$pid" 2>/dev/null || true
+    done
     if [ -n "${QUERY_ID:-}" ]; then
         kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" >/dev/null 2>&1 || true
     fi
@@ -483,7 +486,12 @@ DATAGEN_IMAGE_ID=$(kubectl get pod "$DATAGEN_POD" -o jsonpath='{.status.containe
 # garbage-collected shortly after generation stops — well before the observation
 # window closes — and a `kubectl logs` at the end captured nothing at all.
 DATAGEN_LOG="$BENCHMARK_TIMELINE_DIR/datagen_${TIMESTAMP}.log"
-kubectl logs -f "$DATAGEN_POD" --timestamps > "$DATAGEN_LOG" 2>/dev/null &
+# 200>&- : do NOT let this outlive run.sh holding the flock. Every child
+# inherits fd 200 (the lockfile opened at the top of this script) unless it is
+# closed explicitly, and an orphan that keeps it open makes every FUTURE run
+# abort with "another instance of run.sh is already running" even though none
+# is. The timeline and resource loggers already close it; these did not.
+kubectl logs -f "$DATAGEN_POD" --timestamps > "$DATAGEN_LOG" 2>/dev/null 200>&- &
 DATAGEN_LOG_PID=$!
 
 # The generator loads the whole 3.8 GB CSV into memory BEFORE it emits anything,
@@ -551,8 +559,11 @@ if [ -n "$PLOT_PATTERN_OUT" ]; then
     PATTERN_PY=venv/bin/python3; [ -x "$PATTERN_PY" ] || PATTERN_PY=python3
 
     for attempt in 1 2 3 4 5; do
+        # 200>&- : see the note on the datagen log streamer. This is the
+        # process that was caught holding the lock after its own run had died,
+        # wedging a whole suite on "already running".
         kubectl port-forward svc/nebula-datagen "${PATTERN_LOCAL_PORT}:9090" \
-            > /tmp/nes-pattern-portforward.log 2>&1 &
+            > /tmp/nes-pattern-portforward.log 2>&1 200>&- &
         PATTERN_PORTFWD_PID=$!
         sleep 2
 
@@ -563,7 +574,7 @@ if [ -n "$PLOT_PATTERN_OUT" ]; then
             --duration "$PATTERN_CAPTURE_SECONDS" \
             --out "$PLOT_PATTERN_OUT" \
             --csv "${PLOT_PATTERN_OUT%.png}.csv" \
-            > /tmp/nes-pattern-plot.log 2>&1 &
+            > /tmp/nes-pattern-plot.log 2>&1 200>&- &
         PATTERN_PLOT_PID=$!
 
         sleep 3
