@@ -37,6 +37,9 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+import csv
+import os
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -363,6 +366,134 @@ def find_kafka_lag_csv(query_dir: Path):
     candidates = [p for p in sorted(query_dir.glob("*.csv"))
                   if not p.name.startswith("resources")]
     return candidates[-1] if candidates else None
+
+
+# ----------------------------------------------------------- input rate curve
+#
+# Ported VERBATIM from luftdaten-flink/analyze_all_results.py (load_input_curve,
+# parse_iso_epoch, rate_series) so that offered load is reconstructed by exactly
+# the same method on both systems: per-partition log_end_offset -> full-poll
+# filter -> monotonic guard -> 1s grid -> 10s smoothing window. Any divergence
+# here would make the two systems' input-rate figures incomparable, which is the
+# whole reason this exists.
+#
+# The bridge topology records these offsets already; nothing on the NES side was
+# reading them, so load was only ever reported as a delivered total. The
+# 3-worker union topology has kafka.enabled=false and therefore no offsets at
+# all -- load_input_curve returns an empty series for it, which callers must
+# treat as "not measurable", not as "zero".
+
+
+def load_input_curve(timeline_csv):
+    """Reconstruct produced-records-over-time from the per-partition
+    log_end_offset column (the broker high watermark, which is unaffected by the
+    consumer-commit sawtooth that makes the `lag` column jump in ~4.8M steps).
+
+    Returns (samples, na_rate) with samples = [(epoch_s, total_offset, total_lag)].
+    """
+    if not timeline_csv or not os.path.exists(timeline_csv):
+        return [], None
+    per_ts_end = defaultdict(dict)
+    per_ts_lag = defaultdict(dict)
+    lag_rows = na_rows = 0
+    with open(timeline_csv, newline="") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("event_type") != "kafka_lag":
+                continue
+            lag_rows += 1
+            part = row.get("partition")
+            if not part or not part.isdigit():
+                na_rows += 1
+                continue
+            ts = parse_iso_epoch(row.get("timestamp"))
+            if ts is None:
+                continue
+            try:
+                per_ts_end[ts][part] = int(row["log_end_offset"])
+                per_ts_lag[ts][part] = int(row["lag"])
+            except (ValueError, TypeError, KeyError):
+                na_rows += 1
+    # Only keep polls that reported EVERY partition. A poll that timed out
+    # halfway (the 3s timeout was shorter than a JVM `kafka-consumer-groups.sh
+    # --describe`, so 8-66% of polls were lost or partial) yields a sum over a
+    # subset of partitions, which reads as the topic shrinking and then jumping
+    # — and an adjacent-difference rate of hundreds of thousands per second that
+    # is pure sampling artifact.
+    if not per_ts_end:
+        return [], (na_rows / lag_rows) if lag_rows else None
+    full = max(len(v) for v in per_ts_end.values())
+    samples = [
+        (ts, sum(per_ts_end[ts].values()), sum(per_ts_lag.get(ts, {}).values()))
+        for ts in sorted(per_ts_end)
+        if len(per_ts_end[ts]) == full
+    ]
+    na_rate = (na_rows / lag_rows) if lag_rows else None
+    return samples, na_rate
+
+
+def parse_iso_epoch(text):
+    """'2026-07-24T21:57:04.580Z' -> epoch seconds (float). Hand-rolled to avoid
+    a pandas dependency in what is otherwise a stdlib script."""
+    if not text:
+        return None
+    import datetime
+
+    try:
+        cleaned = text.strip().replace("Z", "+00:00")
+        return datetime.datetime.fromisoformat(cleaned).timestamp()
+    except ValueError:
+        return None
+
+
+def rate_series(samples, window_s=10):
+    """Production rate on a 1-second grid, smoothed over `window_s`.
+
+    Computing a rate from adjacent raw samples is not usable here: the lag
+    poller loses 8-66% of its samples (a JVM `kafka-consumer-groups.sh` per
+    poll), so consecutive rows can be 0.1s or 125s apart and adjacent-difference
+    rates come out anywhere from 0 to millions per second. Interpolating the
+    (monotonic) high-watermark onto a fixed grid first makes the curve
+    comparable across runs and immune to the sampling jitter.
+
+    Returns [(epoch_s, rate_per_s)].
+    """
+    clean = []
+    last_off = None
+    for t, off, _ in samples:
+        if last_off is not None and off < last_off:
+            off = last_off  # high watermark cannot decrease; guard against a partial poll
+        last_off = off
+        if clean and t - clean[-1][0] < 0.5:
+            clean[-1] = (t, off)  # collapse duplicate/near-duplicate timestamps
+            continue
+        clean.append((t, off))
+    if len(clean) < 2:
+        return []
+
+    t0, t1 = clean[0][0], clean[-1][0]
+    grid = []
+    i = 0
+    t = t0
+    while t <= t1:
+        while i + 1 < len(clean) and clean[i + 1][0] < t:
+            i += 1
+        (ta, oa) = clean[i]
+        (tb, ob) = clean[min(i + 1, len(clean) - 1)]
+        if tb > ta:
+            frac = min(1.0, max(0.0, (t - ta) / (tb - ta)))
+            grid.append((t, oa + frac * (ob - oa)))
+        else:
+            grid.append((t, oa))
+        t += 1.0
+
+    out = []
+    for j in range(len(grid)):
+        k = max(0, j - window_s)
+        dt = grid[j][0] - grid[k][0]
+        if dt <= 0:
+            continue
+        out.append((grid[j][0], (grid[j][1] - grid[k][1]) / dt))
+    return out
 
 
 def apply_plot_style(ax, title: str = "", xlabel: str = "", ylabel: str = ""):

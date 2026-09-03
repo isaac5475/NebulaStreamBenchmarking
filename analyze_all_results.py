@@ -21,7 +21,13 @@ previous reports misleading:
 import argparse
 from pathlib import Path
 
-from benchmark_analysis import load_suite, short_label
+from benchmark_analysis import (
+    find_kafka_lag_csv,
+    load_input_curve,
+    load_suite,
+    rate_series,
+    short_label,
+)
 
 
 def fmt(value, digits=1):
@@ -129,6 +135,57 @@ def main():
                 f"| {fmt(dg.get('expected_silent_tail_seconds_per_period'), 0) if dg.get('expected_silent_tail_seconds_per_period') is not None else 'n/a'}s |"
             )
         print()
+        # --- offered load reconstructed from the broker high watermark --------
+        # Same method and same 10s window as the flink harness (the functions are
+        # ported verbatim), so the two systems' input-rate figures are directly
+        # comparable. Reported per query because each query is its own run with
+        # its own generator pass.
+        rows = []
+        for run in runs:
+            samples, na_rate = load_input_curve(find_kafka_lag_csv(run.path))
+            if not samples:
+                rows.append((run, None, None, None, None, na_rate))
+                continue
+            series = rate_series(samples, window_s=10)
+            if not series:
+                rows.append((run, None, None, None, None, na_rate))
+                continue
+            rates = [r for _, r in series]
+            span = series[-1][0] - series[0][0]
+            produced = samples[-1][1] - samples[0][1]
+            dg = run.metadata.get("datagen") or {}
+            design = None
+            if dg.get("data_rate_per_period") and dg.get("period_ms"):
+                design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
+            rows.append((run, max(rates), (produced / span if span else None), design, span, na_rate))
+
+        if any(r[1] is not None for r in rows):
+            print("## Offered load (from Kafka log_end_offset, 10s window)\n")
+            print("| Query | Design mean/s | Measured mean/s | Peak/s | Peak/mean | Span | Lost polls |")
+            print("|---|---:|---:|---:|---:|---:|---:|")
+            for run, peak, mean, design, span, na_rate in rows:
+                if peak is None:
+                    print(f"| {short_label(run.name)} | n/a | n/a | n/a | n/a | n/a | n/a |")
+                    continue
+                ratio = f"{peak / design:.2f}x" if design else "n/a"
+                print(
+                    f"| {short_label(run.name)} "
+                    f"| {fmt(design, 0) if design else 'n/a'} "
+                    f"| {fmt(mean, 0) if mean else 'n/a'} "
+                    f"| {fmt(peak, 0)} "
+                    f"| {ratio} "
+                    f"| {fmt(span, 0)}s "
+                    f"| {fmt(100 * na_rate, 1) + '%' if na_rate is not None else 'n/a'} |"
+                )
+            print()
+        else:
+            print("## Offered load\n")
+            print("> Not measurable for this suite: no Kafka broker in the data path "
+                  "(the 3-worker union topology sets `kafka.enabled: false`, so the "
+                  "generators feed the workers directly over TCP and no `log_end_offset` "
+                  "exists). Load is known from the generator configuration and the "
+                  "delivered totals above.\n")
+
         wrapped = [r for r in runs if (r.metadata.get("datagen") or {}).get("dataset_wrapped")]
         if wrapped:
             names = ", ".join(short_label(r.name).split(" ")[0] for r in wrapped)

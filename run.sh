@@ -545,7 +545,12 @@ PATTERN_PLOT_PID=""
 PATTERN_PORTFWD_PID=""
 if [ -n "$PLOT_PATTERN_OUT" ]; then
     PATTERN_LOCAL_PORT=${PATTERN_LOCAL_PORT:-19093}
-    PATTERN_CAPTURE_SECONDS=$(( DATAGEN_PERIOD_MS / 1000 + 30 ))
+    # Capture the WHOLE run, not one period. This was DATAGEN_PERIOD_MS/1000+30,
+    # which for the standard 600s/300s-period config stopped at 330s -- right as
+    # the second burst began, so every archived burst_pattern.png shows one burst
+    # and a truncated stub of the next, and cannot be used to show the load over
+    # a full run.
+    PATTERN_CAPTURE_SECONDS=$(( DATAGEN_DURATION + 30 ))
     # patternTest_timeseries.py's --timeout is a per-read socket timeout, not a
     # capture budget: it raises (uncaught) the instant no byte arrives within
     # that window. The burst pattern's own silent tail (SILENT_SECONDS,
