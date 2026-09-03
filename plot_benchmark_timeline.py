@@ -38,6 +38,8 @@ import numpy as np
 import pandas as pd
 
 from benchmark_analysis import (
+    load_input_curve,
+    rate_series,
     GRID,
     INK_PRIMARY,
     INK_SECONDARY,
@@ -151,7 +153,8 @@ def main():
         sys.exit(f"error: no parseable lines in {latency_path}")
 
     res = load_resources(find_resources_csv(run_dir), DEFAULT_POD_GROUPS)
-    lag = load_kafka_lag(find_kafka_lag_csv(run_dir))
+    lag_csv = find_kafka_lag_csv(run_dir)
+    lag = load_kafka_lag(lag_csv)
 
     # t=0 is the first record reaching Kafka -- the same anchor the flink
     # harness uses -- so a run that produced no sink output for its first N
@@ -176,15 +179,44 @@ def main():
 
     lat = bucket_latency(trace, args.bucket_seconds, t0_ms)
 
-    panels = 4
+    panels = 5
     fig, axes = plt.subplots(panels, 1, figsize=(13, 3.1 * panels), sharex=True)
     fig.patch.set_facecolor("#ffffff")
 
     coverage = trace.span_seconds
     coverage_pct = (100.0 * coverage / window) if window else float("nan")
 
-    # --- Panel 1: latency ---------------------------------------------------
+    # --- Panel 0: offered load ---------------------------------------------
+    # Reconstructed from the broker high watermark by the same functions the
+    # flink harness uses (see benchmark_analysis.load_input_curve), 10s window,
+    # so this panel is directly comparable to the flink figure. The lag panel
+    # below answers a different question -- how far BEHIND the consumer is --
+    # and cannot substitute for it.
     ax = axes[0]
+    samples, _ = load_input_curve(str(lag_csv) if lag_csv else None)
+    series = rate_series(samples, window_s=10) if samples else []
+    if series:
+        rate_t = [(t * 1000.0 - t0_ms) / 1000.0 for t, _ in series]
+        rate_v = [r for _, r in series]
+        ax.plot(rate_t, rate_v, color=SERIES_COLORS[0], linewidth=2,
+                label="produced into Kafka (10s window)")
+        dg = metadata.get("datagen") or {}
+        if dg.get("data_rate_per_period") and dg.get("period_ms"):
+            design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
+            ax.axhline(design, color=INK_SECONDARY, linestyle="--", linewidth=1.2,
+                       label=f"configured mean {design:,.0f} rec/s")
+        ax.set_ylim(bottom=0)
+        ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
+    else:
+        # No broker in the data path (the 3-worker union topology) or no usable
+        # polls. Saying so beats an empty axis the reader has to interpret.
+        ax.text(0.5, 0.5, "no broker offsets in this run — offered load not measurable",
+                transform=ax.transAxes, ha="center", color=INK_SECONDARY, fontsize=10)
+    apply_plot_style(ax, title="Offered load (from Kafka log_end_offset)",
+                     ylabel="Records / s")
+
+    # --- Panel 1: latency ---------------------------------------------------
+    ax = axes[1]
     ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
     ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
     apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
@@ -193,7 +225,7 @@ def main():
     ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
 
     # --- Panel 2: Kafka consumer lag ---------------------------------------
-    ax = axes[1]
+    ax = axes[2]
     if not lag.empty:
         full = lag["partitions"].max()
         complete = lag[lag["partitions"] == full]
@@ -216,7 +248,7 @@ def main():
     # --- Panel 3: CPU --------------------------------------------------------
     # CPU and memory are separate measures on different scales, so they get
     # their own panel each rather than a second y-axis on one.
-    ax = axes[2]
+    ax = axes[3]
     if not res.empty:
         for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
             ax.plot(secs(frame["ts"]), frame["cpu_m"],
@@ -232,7 +264,7 @@ def main():
     # Same groups/scale as the CPU panel -- kept as its own panel (rather than
     # a second y-axis on panel 3) since CPU and memory are different units,
     # but folded into this one figure rather than a separate companion file.
-    ax = axes[3]
+    ax = axes[4]
     if not res.empty:
         for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
             ax.plot(secs(frame["ts"]), frame["mem_mi"],
@@ -248,7 +280,7 @@ def main():
         for ax in axes:
             ax.set_xlim(0, window)
             ax.axvspan(coverage, window, color=GRID, alpha=0.35, lw=0)
-        axes[0].annotate(
+        axes[1].annotate(
             f"sink output covers {coverage:.0f}s of the {window:.0f}s window ({coverage_pct:.0f}%)",
             xy=(0.99, 0.94), xycoords="axes fraction", ha="right", va="top",
             fontsize=9, color=INK_PRIMARY,
