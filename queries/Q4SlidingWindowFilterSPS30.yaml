@@ -1,11 +1,11 @@
-# Sliding window (10min, 1min) to find spikes (greater than 150) of N05 levels for SPS30 readings and writing results to socket.
+# Sliding window (1hr, 10min) to find spikes (greater than 150) of N05 levels for SPS30 readings and writing results to socket.
 # Technically speaking, this is a sliding window with filter
 
 query: |
   SELECT AVG(n05) as avg_n05, MAX(datagenTimestamp) AS datagenTimestamp
   FROM SPS30_SOURCE
   GROUP BY sensor_id
-  WINDOW SLIDING (timestampParsed, SIZE 10 MINUTES, ADVANCE BY 1 MINUTE)
+  WINDOW SLIDING (timestampParsed, SIZE 1 HOUR, ADVANCE BY 10 MINUTES)
   HAVING avg_n05 > FLOAT64(150)
   INTO RESULTS
 
