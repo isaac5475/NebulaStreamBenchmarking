@@ -12,7 +12,7 @@
 # The partitioning key must match the queries' grouping key, and every stateful
 # query in queries/ groups by sensor_id:
 #   Q3: GROUP BY sensor_id WINDOW TUMBLING (timestampParsed, SIZE 1 MINUTE)
-#   Q4: GROUP BY sensor_id WINDOW SLIDING  (timestampParsed, SIZE 10 MINUTES, ...)
+#   Q4: GROUP BY sensor_id WINDOW SLIDING  (timestampParsed, SIZE 1 HOUR, ...)
 #   Q5: GROUP BY sensor_id WINDOW SLIDING  (timestampParsed, SIZE 1 HOUR, ...)
 # Partitioning by sensor_id puts every reading of a given sensor on exactly one
 # worker, so that worker sees the COMPLETE contents of every window for its
