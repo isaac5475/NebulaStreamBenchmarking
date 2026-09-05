@@ -201,6 +201,12 @@ class QueryRun:
     path: Path
     metadata: dict = field(default_factory=dict)
     trace: LatencyTrace | None = None
+    # Set only for a concurrent multi-query run, where one directory holds one
+    # log per query (latency_output_q1.log, ...) instead of a single
+    # latency_output.log. Everything downstream then treats each query as its
+    # own run, which is what makes a concurrent result comparable row-for-row
+    # with the single-query suites.
+    latency_path: Path | None = None
 
     @property
     def requested_seconds(self) -> float:
@@ -305,9 +311,18 @@ def discover_queries(results_dir) -> list[QueryRun]:
         # skipped here rather than silently reported as an empty result.
         if (child / "INCOMPLETE").exists():
             continue
+        meta = load_run_metadata(child)
         if find_latency_log(child) is None:
+            per_query = sorted(child.glob("latency_output_*.log*"))
+            if not per_query:
+                continue
+            for log in per_query:
+                # latency_output_q3.log / .gz -> q3
+                slug = log.name[len("latency_output_"):].split(".")[0]
+                runs.append(QueryRun(name=f"{child.name}/{slug}", path=child,
+                                     metadata=meta, latency_path=log))
             continue
-        runs.append(QueryRun(name=child.name, path=child, metadata=load_run_metadata(child)))
+        runs.append(QueryRun(name=child.name, path=child, metadata=meta))
     return runs
 
 
@@ -316,7 +331,8 @@ def load_suite(results_dir, max_samples: int | None = None) -> list[QueryRun]:
     runs = discover_queries(results_dir)
     for run in runs:
         run.trace = parse_latency_log(
-            find_latency_log(run.path), name=run.name, max_samples=max_samples
+            run.latency_path or find_latency_log(run.path),
+            name=run.name, max_samples=max_samples,
         )
     return runs
 
