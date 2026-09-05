@@ -136,10 +136,22 @@ echo ""
 FLINK_RESTORE=()
 if [ "$ISOLATE" = true ]; then
     echo "Scaling Flink-side workloads to zero for this suite..."
+    # A leftover FlinkDeployment keeps its JobManager and TaskManager pods
+    # running, and those compete for the same node. Scaling the operator alone
+    # does NOT stop them -- it only stops the controller that manages them, so
+    # the pods carry on. The 20260822 suite was measured that way and recorded
+    # co_tenant_pods: 1. Delete the CR (the flink harness recreates it on its
+    # next run, so nothing is lost) and wait for its pods to actually go.
     if kubectl get flinkdeployment luftdaten-job >/dev/null 2>&1; then
-        echo "  NOTE: a FlinkDeployment is present. It is managed by the Flink operator and"
-        echo "        is NOT scaled here — stop it from the flink repo before measuring."
+        echo "  A FlinkDeployment is present — deleting it so its pods do not compete."
+        kubectl delete flinkdeployment luftdaten-job --ignore-not-found --timeout=120s || true
     fi
+    for _ in $(seq 1 30); do
+        LEFT=$(kubectl get pods --no-headers 2>/dev/null | grep -c '^luftdaten-job' || true)
+        [ "${LEFT:-0}" -eq 0 ] && break
+        echo "  waiting for $LEFT Flink pod(s) to terminate..."
+        sleep 4
+    done
     for res in deployment/flink-kubernetes-operator; do
         if kubectl get "$res" >/dev/null 2>&1; then
             REPLICAS=$(kubectl get "$res" -o jsonpath='{.spec.replicas}')
@@ -148,6 +160,12 @@ if [ "$ISOLATE" = true ]; then
         fi
     done
     echo "  will restore: ${FLINK_RESTORE[*]:-nothing}"
+    REMAINING=$(kubectl get pods --no-headers 2>/dev/null | grep -c '^luftdaten-job' || true)
+    if [ "${REMAINING:-0}" -gt 0 ]; then
+        echo "  WARNING: $REMAINING Flink pod(s) still running — this suite is NOT isolated."
+    else
+        echo "  Flink pods: none running."
+    fi
 fi
 
 restore_isolation() {
