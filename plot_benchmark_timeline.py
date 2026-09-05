@@ -1,24 +1,41 @@
 #!/usr/bin/env python3
 """
-Per-query benchmark timeline: latency, Kafka consumer lag, CPU and memory for
-one run directory, on one shared "seconds since run start" axis.
+Per-query benchmark timeline: latency, CPU and memory for one run directory, on
+one shared "seconds since run start" axis.
 
 This is the figure to read when explaining *why* a latency curve looks the way
-it does -- lag rising means the bridge is behind the generator, CPU flattening
-at the worker's limit means the worker is saturated, and a latency series that
-simply stops means the pipeline went quiet.
+it does -- CPU flattening at a worker's limit means that worker is saturated, a
+single worker pulling away from the others means the partitioning is skewed, and
+a latency series that simply stops means the pipeline went quiet.
+
+CPU and memory are drawn PER POD, not summed per component. With three workers
+each filtering its own sensors, the whole point is whether they carry equal
+load: summing them into one "nebula-worker" line hides exactly the skew the
+figure exists to show. Balanced workers make that hard to draw: their curves
+coincide, so each series carries a distinct marker at a staggered offset (see
+series_style/marker_every) and every coincident line stays countable.
+
+Only the system under test is plotted -- the workers and the CLI. The load
+generators and the latency tracker are benchmark apparatus: they exist to
+create and measure the load, so their resource use characterises the harness
+rather than NebulaStream, and putting them on the same axis invites reading
+harness cost as system cost. They also dominate the scale (a generator holds
+its whole CSV partition in memory, ~2 GB, several times a worker's footprint),
+which compresses the very worker differences the figure is for.
+
+The Kafka consumer-lag panel is gone along with Kafka itself: the generators now
+feed the workers over plain TCP, so there is no broker to ask and no lag series
+to record.
 
 Inputs (auto-discovered inside run_dir; the current fixed names are preferred,
 the older timestamped names are still accepted):
   latency_output.log            raw rtracker output (see benchmark_analysis.py)
-  kafka_lag.csv  / <ts>.csv     timestamp,event_type,partition,current_offset,
-                                log_end_offset,lag,detail
   resources.csv  / resources_<ts>.csv
                                 timestamp,namespace,pod,cpu,memory
-  run_metadata.json             used for datagen_start_epoch and the requested
-                                window length, so the x-axis covers the window
-                                that was *asked for* rather than only the part
-                                that produced output
+  run_metadata.json             used for production_start_epoch and the
+                                requested window length, so the x-axis covers
+                                the window that was *asked for* rather than only
+                                the part that produced output
 
 Latency is bucketed to --bucket-seconds because plotting millions of per-tuple
 points against a handful of infra samples is unreadable and slow. Use
@@ -26,8 +43,8 @@ latency-plotter.py for full-resolution single-run inspection.
 """
 
 import argparse
-import json
 import os
+import re
 import sys
 
 import matplotlib
@@ -38,6 +55,7 @@ import numpy as np
 import pandas as pd
 
 from benchmark_analysis import (
+    find_kafka_lag_csv,
     load_input_curve,
     rate_series,
     GRID,
@@ -45,7 +63,6 @@ from benchmark_analysis import (
     INK_SECONDARY,
     SERIES_COLORS,
     apply_plot_style,
-    find_kafka_lag_csv,
     find_latency_log,
     find_resources_csv,
     load_run_metadata,
@@ -57,44 +74,141 @@ from benchmark_analysis import (
 
 from pathlib import Path
 
-# Default pod groups for the resource panels. Each group is drawn as its own
-# line -- summing the worker together with any replicas hides which component
-# is actually saturating.
-#
-# kafka-tcp-bridge, rtracker-nebula and the kafka broker (my-cluster-*) are
-# deliberately excluded: they're infra/measurement scaffolding, not part of
-# the utilization we're characterizing. nebula-cli is included since it's a
-# Nebula-side instance.
-DEFAULT_POD_GROUPS = {
-    "nebula-worker": "nebula-worker",
-    "nebula-cli": "nebula-cli",
-    "datagen": "datagen",
-}
+# A Deployment pod is "<deployment>-<replicaset-hash>-<suffix>", so the
+# per-instance deployments produce e.g. nebula-worker-2-54bfff54f9-95qdh. The
+# trailing two segments are what distinguishes them from the PRE-MIGRATION
+# single-worker deployment, whose pods look like nebula-worker-564559f5c6-scqc8:
+# that name also begins with "nebula-worker-" followed by digits, so a lax
+# pattern captures "564559" and invents a phantom "worker-564559" series. That
+# pod is still present in resource CSVs on this cluster (the old Deployment was
+# deliberately left running), so this is not hypothetical.
+WORKER_RE = re.compile(r"^nebula-worker-(\d+)-[a-z0-9]+-[a-z0-9]+$")
+CLI_RE = re.compile(r"^nebula-cli-[a-z0-9]+-[a-z0-9]+$")
+SINGLE_WORKER_RE = re.compile(r"^nebula-worker-[a-z0-9]+-[a-z0-9]+$")
+BRIDGE_RE = re.compile(r"^kafka-tcp-bridge-\d+$")
+
+# Marker shapes for the per-pod resource panels, one per worker instance. Shape
+# is the cue that survives what colour and width do not: exported greyscale, a
+# reader with colour-vision deficiency, and -- the case this figure keeps hitting
+# -- perfectly balanced workers whose curves sit on top of one another.
+# Identical to the flink harness's MARKERS list (luftdaten-flink/
+# plot_benchmark_timeline.py), so a NebulaStream CPU/memory panel and a Flink
+# one carry the same shapes for the same series index and can be read side by
+# side in the thesis without a per-figure key.
+WORKER_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+CLI_MARKER = "x"
+
+# Roughly how many markers each series gets across a panel. Enough to follow a
+# line through a crossing, few enough that the markers do not become the line.
+MARKERS_PER_SERIES = 14
+
+# nebula-datagen-run-*, rtracker-nebula and the kafka-namespace pods are
+# deliberately excluded: they are benchmark apparatus, not the system under
+# test. The generators in particular would dominate the memory axis -- each
+# holds its entire CSV partition resident, around 2 GB against a worker's few
+# hundred MB -- and flatten the worker curves this figure exists to compare.
+# (rtracker is nonetheless a real bottleneck here, serialising every sink write
+# through one mutex, so add it deliberately if you are chasing tail latency
+# rather than worker utilisation.)
 
 
-def load_resources(path, pod_groups):
+def classify(pod):
+    """Map a pod name to a series label, or None to leave it out of the plot.
+
+    Handles both NebulaStream topologies with one classifier so the two produce
+    comparable figures: the distributed one names its workers
+    nebula-worker-<N>-<rs>-<id>, the single-worker (kafka-bridge) one just
+    nebula-worker-<rs>-<id>, which is series worker-1. Bridge replicas are one
+    series -- eight lines for eight replicas of the same apparatus would bury
+    the worker curve this panel exists to show.
+    """
+    pod = str(pod)
+    m = WORKER_RE.match(pod)
+    if m:
+        return f"worker-{int(m.group(1))}"
+    if SINGLE_WORKER_RE.match(pod):
+        return "worker-1"
+    if CLI_RE.match(pod):
+        return "cli"
+    if BRIDGE_RE.match(pod):
+        return "bridge"
+    return None
+
+
+def series_style(label):
+    """(colour, linestyle, linewidth, z-order, marker) for a series label.
+
+    Line WIDTH descends with the instance number, and later instances are drawn
+    on top. When the instances are balanced -- which is the goal of the
+    sensor-partitioned split -- their curves coincide exactly, and equal-width
+    lines mean only the last one drawn is visible. A reader then cannot tell a
+    perfectly balanced run from one where two workers are missing entirely.
+    Descending widths make every coincident series legible as a band.
+
+    Width alone stops working once the curves are *exactly* coincident for a
+    long stretch: the band is then a single fat line with no way to count what
+    is in it. The MARKER carries that information -- each series gets its own
+    shape at its own offset along x (see marker_every), so an overlap reads as
+    an alternating run of circles, squares and triangles rather than as one
+    line.
+    """
+    if label.startswith("worker-"):
+        idx = int(label.split("-")[1]) - 1
+        return (SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx,
+                3 + idx, WORKER_MARKERS[idx % len(WORKER_MARKERS)])
+    if label == "bridge":
+        # Apparatus, not the system under test: dashed and behind the workers.
+        return INK_SECONDARY, "--", 1.6, 2, "P"
+    return INK_SECONDARY, "-", 2.0, 10, CLI_MARKER
+
+
+def marker_every(points, position, total):
+    """`markevery` for series `position` of `total`, over `points` samples.
+
+    Every series shares one stride so the markers stay evenly spaced, but each
+    starts at a different offset within that stride. Coincident curves therefore
+    never place their markers on the same sample: the shapes interleave along
+    the shared line instead of stacking into an unreadable blob at one point.
+    """
+    if points <= 0:
+        return None
+    stride = max(total, round(points / MARKERS_PER_SERIES))
+    return (position * stride // max(total, 1)) % stride, stride
+
+
+def sort_key(label):
+    """workers first, then cli; numerically within a kind."""
+    kind = {"worker": 0, "cli": 1, "bridge": 2}.get(label.split("-")[0], 3)
+    num = int(label.split("-")[1]) if "-" in label and label.split("-")[1].isdigit() else 0
+    return (kind, num)
+
+
+def load_resources(path):
     if path is None:
-        return pd.DataFrame()
+        return pd.DataFrame(), []
     df = pd.read_csv(path, dtype=str)
     if df.empty or "pod" not in df.columns:
-        return pd.DataFrame()
+        return pd.DataFrame(), []
     df = df[df["pod"].astype(str) != "NA"].copy()
     if df.empty:
-        return df
+        return df, []
     df["ts"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     df["cpu_m"] = df["cpu"].map(parse_cpu_millicores)
     df["mem_mi"] = df["memory"].map(parse_mem_mib)
+    df["series"] = df["pod"].map(classify)
 
-    def label(pod):
-        for name, prefix in pod_groups.items():
-            if str(pod).startswith(prefix):
-                return name
-        return None
+    # A pod that looks like part of this topology but does not match the
+    # expected name shape is reported rather than silently dropped -- that is
+    # how a renamed Deployment would quietly disappear from every figure.
+    unmatched = sorted({
+        p for p in df.loc[df["series"].isna(), "pod"].astype(str).unique()
+        if p.startswith(("nebula-worker", "nebula-cli"))
+    })
 
-    df["group"] = df["pod"].map(label)
-    df = df.dropna(subset=["group", "ts"])
-    # Sum across replicas within a group (8 bridge pods -> one bridge line).
-    return df.groupby(["group", "ts"], as_index=False)[["cpu_m", "mem_mi"]].sum()
+    df = df.dropna(subset=["series", "ts"])
+    # One pod per series in normal operation; the groupby only matters if a pod
+    # was replaced mid-run and two overlap for a sample or two.
+    return df.groupby(["series", "ts"], as_index=False)[["cpu_m", "mem_mi"]].sum(), unmatched
 
 
 def load_kafka_lag(path):
@@ -130,6 +244,36 @@ def bucket_latency(trace, bucket_seconds, t0_ms):
     return out
 
 
+def draw_resource_panel(ax, res, column, title, ylabel, xlabel=None):
+    """Draw one per-pod panel. Returns (handles, labels) for a figure legend.
+
+    No per-axes legend: both resource panels carry the same series, so one
+    figure-level legend describes them both and nothing is drawn on top of the
+    data (the previous per-axes legend landed in the middle of the CPU curves).
+    """
+    if res.empty:
+        ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
+                ha="center", color=INK_SECONDARY, fontsize=10)
+        apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
+        return [], []
+    handles, labels = [], []
+    groups = sorted(res.groupby("series"), key=lambda kv: sort_key(kv[0]))
+    for position, (label, frame) in enumerate(groups):
+        colour, style, width, z, marker = series_style(label)
+        frame = frame.sort_values("ts")
+        line, = ax.plot(frame["secs"], frame[column], color=colour, linestyle=style,
+                        linewidth=width, label=label, zorder=z,
+                        alpha=1.0 if style == "-" else 0.85,
+                        marker=marker, markersize=6.0,
+                        markevery=marker_every(len(frame), position, len(groups)),
+                        markeredgecolor="#ffffff", markeredgewidth=0.9,
+                        markerfacecolor=colour)
+        handles.append(line)
+        labels.append(label)
+    apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
+    return handles, labels
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -152,11 +296,12 @@ def main():
     if trace.count == 0:
         sys.exit(f"error: no parseable lines in {latency_path}")
 
-    res = load_resources(find_resources_csv(run_dir), DEFAULT_POD_GROUPS)
-    lag_csv = find_kafka_lag_csv(run_dir)
-    lag = load_kafka_lag(lag_csv)
+    res, unmatched = load_resources(find_resources_csv(run_dir))
+    for pod in unmatched:
+        print(f"note: pod {pod!r} did not match any known series and is not plotted",
+              file=sys.stderr)
 
-    # t=0 is the first record reaching Kafka -- the same anchor the flink
+    # t=0 is the first record reaching the sink -- the same anchor the flink
     # harness uses -- so a run that produced no sink output for its first N
     # seconds shows that as empty space rather than silently shifting the whole
     # series left. `datagen_start_epoch` is the pre-alignment field name.
@@ -167,56 +312,71 @@ def main():
         candidates = [trace.t0_ms]
         if not res.empty:
             candidates.append(int(res["ts"].min().timestamp() * 1000))
-        if not lag.empty:
-            candidates.append(int(lag["ts"].min().timestamp() * 1000))
         t0_ms = min(candidates)
 
     window = float(metadata.get("observe_seconds_requested")
                    or metadata.get("requested_duration_seconds") or 0)
 
-    def secs(ts_series):
-        return (ts_series.astype("int64") / 1e6 - t0_ms) / 1000.0
+    if not res.empty:
+        res = res.copy()
+        res["secs"] = (res["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0
 
     lat = bucket_latency(trace, args.bucket_seconds, t0_ms)
 
-    panels = 5
+    # Offered load and consumer lag both come from the Kafka broker, so both
+    # exist or neither does. The distributed topology feeds workers straight
+    # over TCP (kafka.enabled: false) and has no broker at all -- drawing two
+    # "not measurable" panels there would be noise, so the Kafka panels appear
+    # only when there is a broker in the data path. CPU and memory are drawn
+    # identically either way, which is what makes the two topologies
+    # comparable.
+    lag_csv = find_kafka_lag_csv(run_dir)
+    offered = rate_series(load_input_curve(str(lag_csv) if lag_csv else None)[0],
+                          window_s=10)
+    lag = load_kafka_lag(lag_csv) if lag_csv else pd.DataFrame()
+    has_kafka = bool(offered) or not lag.empty
+
+    panels = 5 if has_kafka else 3
     fig, axes = plt.subplots(panels, 1, figsize=(13, 3.1 * panels), sharex=True)
     fig.patch.set_facecolor("#ffffff")
 
     coverage = trace.span_seconds
     coverage_pct = (100.0 * coverage / window) if window else float("nan")
 
-    # --- Panel 0: offered load ---------------------------------------------
-    # Reconstructed from the broker high watermark by the same functions the
-    # flink harness uses (see benchmark_analysis.load_input_curve), 10s window,
-    # so this panel is directly comparable to the flink figure. The lag panel
-    # below answers a different question -- how far BEHIND the consumer is --
-    # and cannot substitute for it.
-    ax = axes[0]
-    samples, _ = load_input_curve(str(lag_csv) if lag_csv else None)
-    series = rate_series(samples, window_s=10) if samples else []
-    if series:
-        rate_t = [(t * 1000.0 - t0_ms) / 1000.0 for t, _ in series]
-        rate_v = [r for _, r in series]
-        ax.plot(rate_t, rate_v, color=SERIES_COLORS[0], linewidth=2,
-                label="produced into Kafka (10s window)")
-        dg = metadata.get("datagen") or {}
-        if dg.get("data_rate_per_period") and dg.get("period_ms"):
-            design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
-            ax.axhline(design, color=INK_SECONDARY, linestyle="--", linewidth=1.2,
-                       label=f"configured mean {design:,.0f} rec/s")
-        ax.set_ylim(bottom=0)
-        ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
-    else:
-        # No broker in the data path (the 3-worker union topology) or no usable
-        # polls. Saying so beats an empty axis the reader has to interpret.
-        ax.text(0.5, 0.5, "no broker offsets in this run — offered load not measurable",
-                transform=ax.transAxes, ha="center", color=INK_SECONDARY, fontsize=10)
-    apply_plot_style(ax, title="Offered load (from Kafka log_end_offset)",
-                     ylabel="Records / s")
+    # --- Kafka panels, only with a broker in the path -----------------------
+    if has_kafka:
+        ax = axes[0]
+        if offered:
+            ax.plot([(t * 1000.0 - t0_ms) / 1000.0 for t, _ in offered],
+                    [r for _, r in offered], color=SERIES_COLORS[0], linewidth=2,
+                    label="produced into Kafka (10s window)")
+            dg = metadata.get("datagen") or {}
+            if dg.get("data_rate_per_period") and dg.get("period_ms"):
+                design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
+                ax.axhline(design, color=INK_SECONDARY, linestyle="--", linewidth=1.2,
+                           label=f"configured mean {design:,.0f} rec/s")
+            ax.set_ylim(bottom=0)
+            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
+        apply_plot_style(ax, title="Offered load (from Kafka log_end_offset)",
+                         ylabel="Records / s")
 
-    # --- Panel 1: latency ---------------------------------------------------
-    ax = axes[1]
+        ax = axes[2]
+        if not lag.empty:
+            full = lag["partitions"].max()
+            complete = lag[lag["partitions"] == full]
+            partial = lag[lag["partitions"] < full]
+            ax.plot((complete["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
+                    complete["lag"], color=SERIES_COLORS[2], linewidth=2,
+                    label=f"total lag ({full} partitions)")
+            if not partial.empty:
+                ax.scatter((partial["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
+                           partial["lag"], s=12, color=GRID,
+                           label="partial sample (some partitions timed out)")
+            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
+        apply_plot_style(ax, title="Kafka consumer lag", ylabel="Messages behind")
+
+    # --- latency ------------------------------------------------------------
+    ax = axes[1 if has_kafka else 0]
     ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
     ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
     apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
@@ -224,63 +384,24 @@ def main():
     ax.set_yscale("log")
     ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
 
-    # --- Panel 2: Kafka consumer lag ---------------------------------------
-    ax = axes[2]
-    if not lag.empty:
-        full = lag["partitions"].max()
-        complete = lag[lag["partitions"] == full]
-        partial = lag[lag["partitions"] < full]
-        ax.plot(secs(complete["ts"]), complete["lag"], color=SERIES_COLORS[2], linewidth=2,
-                label=f"total lag ({full} partitions)")
-        if not partial.empty:
-            # Drawn but visually demoted: these samples are missing partitions
-            # because the broker-side describe timed out, so their totals are
-            # an undercount and must not be read as the lag dropping.
-            ax.scatter(secs(partial["ts"]), partial["lag"], s=12, color=GRID,
-                       label="partial sample (some partitions timed out)")
-        ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
-    else:
-        ax.text(0.5, 0.5, "no Kafka lag samples in this run", transform=ax.transAxes,
-                ha="center", color=INK_SECONDARY, fontsize=10)
-    apply_plot_style(ax, title="Kafka consumer lag (kafka-tcp-bridge groups)",
-                     ylabel="Messages behind")
-
-    # --- Panel 3: CPU --------------------------------------------------------
-    # CPU and memory are separate measures on different scales, so they get
-    # their own panel each rather than a second y-axis on one.
-    ax = axes[3]
-    if not res.empty:
-        for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
-            ax.plot(secs(frame["ts"]), frame["cpu_m"],
-                    color=SERIES_COLORS[i % len(SERIES_COLORS)], linewidth=2, label=group)
-        ax.legend(frameon=False, fontsize=9, ncol=3, labelcolor=INK_SECONDARY)
-    else:
-        ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
-                ha="center", color=INK_SECONDARY, fontsize=10)
-    apply_plot_style(ax, title="CPU by component (summed over replicas)",
-                     ylabel="CPU (millicores)")
-
-    # --- Panel 4: memory ----------------------------------------------------
-    # Same groups/scale as the CPU panel -- kept as its own panel (rather than
-    # a second y-axis on panel 3) since CPU and memory are different units,
-    # but folded into this one figure rather than a separate companion file.
-    ax = axes[4]
-    if not res.empty:
-        for i, (group, frame) in enumerate(sorted(res.groupby("group"))):
-            ax.plot(secs(frame["ts"]), frame["mem_mi"],
-                    color=SERIES_COLORS[i % len(SERIES_COLORS)], linewidth=2, label=group)
-        ax.legend(frameon=False, fontsize=9, ncol=3, labelcolor=INK_SECONDARY)
-    else:
-        ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
-                ha="center", color=INK_SECONDARY, fontsize=10)
-    apply_plot_style(ax, title="Memory by component (summed over replicas)",
-                     xlabel="Seconds since datagen start", ylabel="Memory (MiB)")
+    # --- Panels 2 and 3: CPU then memory, per pod ---------------------------
+    # Separate panels rather than a second y-axis, since millicores and MiB do
+    # not share a scale.
+    cpu_ax, mem_ax = (axes[3], axes[4]) if has_kafka else (axes[1], axes[2])
+    handles, labels = draw_resource_panel(
+        cpu_ax, res, "cpu_m",
+        "CPU per pod (system under test only; one marker shape per pod, line width descends with worker number)",
+        "CPU (millicores)")
+    draw_resource_panel(
+        mem_ax, res, "mem_mi",
+        "Memory per pod (system under test only)",
+        "Memory (MiB)", xlabel="Seconds since first sink record")
 
     if window:
         for ax in axes:
             ax.set_xlim(0, window)
             ax.axvspan(coverage, window, color=GRID, alpha=0.35, lw=0)
-        axes[1].annotate(
+        axes[1 if has_kafka else 0].annotate(
             f"sink output covers {coverage:.0f}s of the {window:.0f}s window ({coverage_pct:.0f}%)",
             xy=(0.99, 0.94), xycoords="axes fraction", ha="right", va="top",
             fontsize=9, color=INK_PRIMARY,
@@ -288,7 +409,13 @@ def main():
 
     fig.suptitle(f"{args.title or run_dir.name} — {trace.count:,} sink tuples", x=0.005,
                  ha="left", fontsize=13, color=INK_PRIMARY)
-    fig.tight_layout(rect=(0, 0, 1, 0.98))
+    if handles:
+        fig.legend(handles, labels, loc="lower center", ncol=min(len(labels), 7),
+                   frameon=False, fontsize=9, labelcolor=INK_SECONDARY,
+                   bbox_to_anchor=(0.5, 0.0))
+        fig.tight_layout(rect=(0, 0.035, 1, 0.98))
+    else:
+        fig.tight_layout(rect=(0, 0, 1, 0.98))
     os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
     fig.savefig(args.output, dpi=150, facecolor="#ffffff")
     print(f"wrote {args.output}")
