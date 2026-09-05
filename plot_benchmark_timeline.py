@@ -55,6 +55,9 @@ import numpy as np
 import pandas as pd
 
 from benchmark_analysis import (
+    find_kafka_lag_csv,
+    load_input_curve,
+    rate_series,
     GRID,
     INK_PRIMARY,
     INK_SECONDARY,
@@ -81,12 +84,18 @@ from pathlib import Path
 # deliberately left running), so this is not hypothetical.
 WORKER_RE = re.compile(r"^nebula-worker-(\d+)-[a-z0-9]+-[a-z0-9]+$")
 CLI_RE = re.compile(r"^nebula-cli-[a-z0-9]+-[a-z0-9]+$")
+SINGLE_WORKER_RE = re.compile(r"^nebula-worker-[a-z0-9]+-[a-z0-9]+$")
+BRIDGE_RE = re.compile(r"^kafka-tcp-bridge-\d+$")
 
 # Marker shapes for the per-pod resource panels, one per worker instance. Shape
 # is the cue that survives what colour and width do not: exported greyscale, a
 # reader with colour-vision deficiency, and -- the case this figure keeps hitting
 # -- perfectly balanced workers whose curves sit on top of one another.
-WORKER_MARKERS = ["o", "s", "^", "D", "v"]
+# Identical to the flink harness's MARKERS list (luftdaten-flink/
+# plot_benchmark_timeline.py), so a NebulaStream CPU/memory panel and a Flink
+# one carry the same shapes for the same series index and can be read side by
+# side in the thesis without a per-figure key.
+WORKER_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 CLI_MARKER = "x"
 
 # Roughly how many markers each series gets across a panel. Enough to follow a
@@ -104,13 +113,25 @@ MARKERS_PER_SERIES = 14
 
 
 def classify(pod):
-    """Map a pod name to a series label, or None to leave it out of the plot."""
+    """Map a pod name to a series label, or None to leave it out of the plot.
+
+    Handles both NebulaStream topologies with one classifier so the two produce
+    comparable figures: the distributed one names its workers
+    nebula-worker-<N>-<rs>-<id>, the single-worker (kafka-bridge) one just
+    nebula-worker-<rs>-<id>, which is series worker-1. Bridge replicas are one
+    series -- eight lines for eight replicas of the same apparatus would bury
+    the worker curve this panel exists to show.
+    """
     pod = str(pod)
     m = WORKER_RE.match(pod)
     if m:
         return f"worker-{int(m.group(1))}"
+    if SINGLE_WORKER_RE.match(pod):
+        return "worker-1"
     if CLI_RE.match(pod):
         return "cli"
+    if BRIDGE_RE.match(pod):
+        return "bridge"
     return None
 
 
@@ -135,6 +156,9 @@ def series_style(label):
         idx = int(label.split("-")[1]) - 1
         return (SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx,
                 3 + idx, WORKER_MARKERS[idx % len(WORKER_MARKERS)])
+    if label == "bridge":
+        # Apparatus, not the system under test: dashed and behind the workers.
+        return INK_SECONDARY, "--", 1.6, 2, "P"
     return INK_SECONDARY, "-", 2.0, 10, CLI_MARKER
 
 
@@ -154,7 +178,7 @@ def marker_every(points, position, total):
 
 def sort_key(label):
     """workers first, then cli; numerically within a kind."""
-    kind = {"worker": 0, "cli": 1}.get(label.split("-")[0], 2)
+    kind = {"worker": 0, "cli": 1, "bridge": 2}.get(label.split("-")[0], 3)
     num = int(label.split("-")[1]) if "-" in label and label.split("-")[1].isdigit() else 0
     return (kind, num)
 
@@ -185,6 +209,27 @@ def load_resources(path):
     # One pod per series in normal operation; the groupby only matters if a pod
     # was replaced mid-run and two overlap for a sample or two.
     return df.groupby(["series", "ts"], as_index=False)[["cpu_m", "mem_mi"]].sum(), unmatched
+
+
+def load_kafka_lag(path):
+    if path is None:
+        return pd.DataFrame()
+    df = pd.read_csv(path, dtype=str)
+    if df.empty or "event_type" not in df.columns:
+        return pd.DataFrame()
+    df = df[(df["event_type"] == "kafka_lag") & (df["partition"] != "NA")].copy()
+    if df.empty:
+        return df
+    df["ts"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+    df["lag"] = pd.to_numeric(df["lag"], errors="coerce")
+    df = df.dropna(subset=["ts", "lag"])
+    if df.empty:
+        return df
+    # Total lag across all partitions at each sample instant. Samples where the
+    # broker exec timed out on some partitions would otherwise read as a dip,
+    # so the partition count is carried along and used to mask partial samples.
+    agg = df.groupby("ts").agg(lag=("lag", "sum"), partitions=("partition", "nunique")).reset_index()
+    return agg
 
 
 def bucket_latency(trace, bucket_seconds, t0_ms):
@@ -278,15 +323,60 @@ def main():
 
     lat = bucket_latency(trace, args.bucket_seconds, t0_ms)
 
-    panels = 3
+    # Offered load and consumer lag both come from the Kafka broker, so both
+    # exist or neither does. The distributed topology feeds workers straight
+    # over TCP (kafka.enabled: false) and has no broker at all -- drawing two
+    # "not measurable" panels there would be noise, so the Kafka panels appear
+    # only when there is a broker in the data path. CPU and memory are drawn
+    # identically either way, which is what makes the two topologies
+    # comparable.
+    lag_csv = find_kafka_lag_csv(run_dir)
+    offered = rate_series(load_input_curve(str(lag_csv) if lag_csv else None)[0],
+                          window_s=10)
+    lag = load_kafka_lag(lag_csv) if lag_csv else pd.DataFrame()
+    has_kafka = bool(offered) or not lag.empty
+
+    panels = 5 if has_kafka else 3
     fig, axes = plt.subplots(panels, 1, figsize=(13, 3.1 * panels), sharex=True)
     fig.patch.set_facecolor("#ffffff")
 
     coverage = trace.span_seconds
     coverage_pct = (100.0 * coverage / window) if window else float("nan")
 
-    # --- Panel 1: latency ---------------------------------------------------
-    ax = axes[0]
+    # --- Kafka panels, only with a broker in the path -----------------------
+    if has_kafka:
+        ax = axes[0]
+        if offered:
+            ax.plot([(t * 1000.0 - t0_ms) / 1000.0 for t, _ in offered],
+                    [r for _, r in offered], color=SERIES_COLORS[0], linewidth=2,
+                    label="produced into Kafka (10s window)")
+            dg = metadata.get("datagen") or {}
+            if dg.get("data_rate_per_period") and dg.get("period_ms"):
+                design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
+                ax.axhline(design, color=INK_SECONDARY, linestyle="--", linewidth=1.2,
+                           label=f"configured mean {design:,.0f} rec/s")
+            ax.set_ylim(bottom=0)
+            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
+        apply_plot_style(ax, title="Offered load (from Kafka log_end_offset)",
+                         ylabel="Records / s")
+
+        ax = axes[2]
+        if not lag.empty:
+            full = lag["partitions"].max()
+            complete = lag[lag["partitions"] == full]
+            partial = lag[lag["partitions"] < full]
+            ax.plot((complete["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
+                    complete["lag"], color=SERIES_COLORS[2], linewidth=2,
+                    label=f"total lag ({full} partitions)")
+            if not partial.empty:
+                ax.scatter((partial["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
+                           partial["lag"], s=12, color=GRID,
+                           label="partial sample (some partitions timed out)")
+            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
+        apply_plot_style(ax, title="Kafka consumer lag", ylabel="Messages behind")
+
+    # --- latency ------------------------------------------------------------
+    ax = axes[1 if has_kafka else 0]
     ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
     ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
     apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
@@ -297,12 +387,13 @@ def main():
     # --- Panels 2 and 3: CPU then memory, per pod ---------------------------
     # Separate panels rather than a second y-axis, since millicores and MiB do
     # not share a scale.
+    cpu_ax, mem_ax = (axes[3], axes[4]) if has_kafka else (axes[1], axes[2])
     handles, labels = draw_resource_panel(
-        axes[1], res, "cpu_m",
+        cpu_ax, res, "cpu_m",
         "CPU per pod (system under test only; one marker shape per pod, line width descends with worker number)",
         "CPU (millicores)")
     draw_resource_panel(
-        axes[2], res, "mem_mi",
+        mem_ax, res, "mem_mi",
         "Memory per pod (system under test only)",
         "Memory (MiB)", xlabel="Seconds since first sink record")
 
@@ -310,7 +401,7 @@ def main():
         for ax in axes:
             ax.set_xlim(0, window)
             ax.axvspan(coverage, window, color=GRID, alpha=0.35, lw=0)
-        axes[0].annotate(
+        axes[1 if has_kafka else 0].annotate(
             f"sink output covers {coverage:.0f}s of the {window:.0f}s window ({coverage_pct:.0f}%)",
             xy=(0.99, 0.94), xycoords="axes fraction", ha="right", va="top",
             fontsize=9, color=INK_PRIMARY,
