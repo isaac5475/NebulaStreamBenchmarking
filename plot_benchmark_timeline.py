@@ -112,6 +112,11 @@ MARKERS_PER_SERIES = 14
 # rather than worker utilisation.)
 
 
+# Set per run by load_resources(): True when the sample set contains numbered
+# workers, i.e. this is the distributed topology.
+_has_numbered_workers = False
+
+
 def classify(pod):
     """Map a pod name to a series label, or None to leave it out of the plot.
 
@@ -127,7 +132,12 @@ def classify(pod):
     if m:
         return f"worker-{int(m.group(1))}"
     if SINGLE_WORKER_RE.match(pod):
-        return "worker-1"
+        # Only when this run has no numbered workers. Both topologies can leave
+        # pods on the same cluster -- a stray nebula-worker-<rs>-<id> from the
+        # bridge topology was still resident during the 3-worker rerun -- and
+        # mapping it to worker-1 unconditionally draws a phantom fourth series
+        # next to the real nebula-worker-1. The numbered form wins when present.
+        return "worker-1" if not _has_numbered_workers else None
     if CLI_RE.match(pod):
         return "cli"
     if BRIDGE_RE.match(pod):
@@ -184,6 +194,7 @@ def sort_key(label):
 
 
 def load_resources(path):
+    global _has_numbered_workers
     if path is None:
         return pd.DataFrame(), []
     df = pd.read_csv(path, dtype=str)
@@ -195,6 +206,8 @@ def load_resources(path):
     df["ts"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     df["cpu_m"] = df["cpu"].map(parse_cpu_millicores)
     df["mem_mi"] = df["memory"].map(parse_mem_mib)
+    _has_numbered_workers = bool(df["pod"].astype(str).map(
+        lambda p: WORKER_RE.match(p) is not None).any())
     df["series"] = df["pod"].map(classify)
 
     # A pod that looks like part of this topology but does not match the
