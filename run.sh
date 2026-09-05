@@ -50,24 +50,55 @@ source "$SCRIPT_DIR/utils/resource_logging.sh"
 # ---------------------------------------------------------------------------
 SKIP_BUILD=false
 SKIP_INFRA=false
+# Declared up front so the EXIT trap can iterate them even if the run dies
+# before submission.
+QUERY_IDS=()
+QUERY_FILES_REMOTE=()
 RUN_DIR=""
 QUERY_FILE=""
+# Multi-query mode: --query may be repeated. One --query behaves exactly as
+# before (QUERY_FILE stays set, every single-query code path is untouched);
+# two or more switch on the concurrent path, where each query gets its own
+# bridge set and its own rtracker (see utils/make_multiquery.py for why they
+# cannot be shared).
+QUERY_FILES=()
 PLOT_PATTERN_OUT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build|-s)     SKIP_BUILD=true; shift ;;
         --skip-infra)        SKIP_INFRA=true; shift ;;
         --run-dir)           RUN_DIR="$2"; shift 2 ;;
-        --query)             QUERY_FILE="$2"; shift 2 ;;
+        --query)             QUERY_FILES+=("$2"); shift 2 ;;
         --plot-pattern-out)  PLOT_PATTERN_OUT="$2"; shift 2 ;;
         -*) echo "Unknown option: $1"; echo "Usage: ./run.sh [--query FILE] [--skip-build] [--skip-infra] [--run-dir DIR] [--plot-pattern-out FILE]"; exit 1 ;;
-        *)  QUERY_FILE="$1"; shift ;;
+        *)  QUERY_FILES+=("$1"); shift ;;
     esac
 done
 
-[ -z "$QUERY_FILE" ] && { echo "ERROR: no query given. Usage: ./run.sh --query <file-under-queries/>"; exit 1; }
-[ -f "$SCRIPT_DIR/queries/$QUERY_FILE" ] || { echo "ERROR: queries/$QUERY_FILE not found."; exit 1; }
+[ ${#QUERY_FILES[@]} -eq 0 ] && { echo "ERROR: no query given. Usage: ./run.sh --query <file-under-queries/> [--query ...]"; exit 1; }
+for q in "${QUERY_FILES[@]}"; do
+    [ -f "$SCRIPT_DIR/queries/$q" ] || { echo "ERROR: queries/$q not found."; exit 1; }
+done
+MULTI=false
+[ ${#QUERY_FILES[@]} -gt 1 ] && MULTI=true
+# QUERY_FILE / QUERY_NAME stay meaningful in both modes: single-query paths use
+# them unchanged, and in multi-query mode the first query names the run so the
+# result directory and metadata have a stable identity.
+QUERY_FILE="${QUERY_FILES[0]}"
 QUERY_NAME="${QUERY_FILE%.yaml}"
+if [ "$MULTI" = true ]; then
+    QUERY_NAMES=()
+    QUERY_SLUGS=()
+    for q in "${QUERY_FILES[@]}"; do
+        n="${q%.yaml}"
+        QUERY_NAMES+=("$n")
+        # q3 from Q3TumblingWindowMapSPS30 — the slug make_multiquery.py used
+        # for this query's bridge set, rtracker and latency log.
+        QUERY_SLUGS+=("$(echo "$n" | grep -oE '^Q[0-9]+' | tr 'A-Z' 'a-z')")
+    done
+    QUERY_NAME="multiquery_$(IFS=_; echo "${QUERY_SLUGS[*]}")"
+    echo "Multi-query mode: ${#QUERY_FILES[@]} concurrent queries -> $QUERY_NAME"
+fi
 
 # .env holds plain assignments, so sourcing it would overwrite anything the
 # caller exported. run_all_queries.sh passes SLEEP_SECONDS through the
@@ -239,9 +270,13 @@ cleanup() {
     for pid in ${PATTERN_PLOT_PID:-} ${PATTERN_PORTFWD_PID:-}; do
         kill "$pid" 2>/dev/null || true
     done
-    if [ -n "${QUERY_ID:-}" ]; then
-        kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" >/dev/null 2>&1 || true
-    fi
+    # Every registered query, not just the first: a leftover query keeps
+    # consuming from its bridge set and would corrupt the next run.
+    for idx in "${!QUERY_IDS[@]}"; do
+        [ -n "${QUERY_IDS[$idx]:-}" ] || continue
+        kubectl exec deploy/nebula-cli -- nes-cli \
+            -t "${QUERY_FILES_REMOTE[$idx]}" stop "${QUERY_IDS[$idx]}" >/dev/null 2>&1 || true
+    done
     kubectl delete job nebula-datagen-run --ignore-not-found >/dev/null 2>&1 || true
     exit "$rc"
 }
@@ -280,6 +315,16 @@ else
         minikube cp "$f" "/home/docker/queries/$(basename "$f")" &
     done
     wait
+    # The concurrent variants live in a subdirectory and are referenced as
+    # /catalog/multiquery/<Q>.yaml, so they need the same sync.
+    if [ -d "$SCRIPT_DIR/queries/multiquery" ]; then
+        minikube ssh -- "sudo mkdir -p /home/docker/queries/multiquery && sudo chmod -R 0777 /home/docker/queries/multiquery"
+        for f in "$SCRIPT_DIR"/queries/multiquery/*.yaml; do
+            [ -e "$f" ] || continue
+            minikube cp "$f" "/home/docker/queries/multiquery/$(basename "$f")" &
+        done
+        wait
+    fi
 
     echo "Checking Kafka (Strimzi)..."
     kubectl get namespace kafka >/dev/null 2>&1 || kubectl create namespace kafka
@@ -350,8 +395,18 @@ echo "Deploying infrastructure..."
 kubectl apply -f k8s/NebulaWorkerService.yaml
 kubectl apply -f k8s/NebulaWorkerDeployment.yaml
 kubectl apply -f k8s/NebulaCLIDeployment.yaml
-kubectl apply -f k8s/KafkaTcpBridgeService.yaml
-kubectl apply -f k8s/KafkaTcpBridge.yaml
+if [ "$MULTI" = true ]; then
+    # One bridge set and one rtracker per query. A bridge serves exactly one TCP
+    # client, so concurrent queries cannot share a set; one rtracker log cannot
+    # be split back into per-query latency. Generated by utils/make_multiquery.py.
+    for sl in "${QUERY_SLUGS[@]}"; do
+        kubectl apply -f "k8s/multiquery/KafkaTcpBridge-${sl}.yaml"
+        kubectl apply -f "k8s/multiquery/RtrackerNebula-${sl}.yaml"
+    done
+else
+    kubectl apply -f k8s/KafkaTcpBridgeService.yaml
+    kubectl apply -f k8s/KafkaTcpBridge.yaml
+fi
 kubectl delete configmap/rtracker-config --ignore-not-found
 kubectl delete configmap/nebula-datagen-config --ignore-not-found
 kubectl apply -f k8s/NebulaDatagenConfig.yaml
@@ -359,9 +414,11 @@ kubectl apply -f k8s/NebulaDatagenConfig.yaml
 # --plot-pattern-out depends on it existing, so it is applied unconditionally
 # rather than adding a first-run-only special case (mirrors luftdaten-flink).
 kubectl apply -f k8s/NebulaDatagenService.yaml
-kubectl apply -f k8s/RtrackerNebulaConfig.yaml
-kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
-kubectl apply -f k8s/RtrackerNebulaService.yaml
+if [ "$MULTI" = false ]; then
+    kubectl apply -f k8s/RtrackerNebulaConfig.yaml
+    kubectl apply -f k8s/RtrackerNebulaDeployment.yaml
+    kubectl apply -f k8s/RtrackerNebulaService.yaml
+fi
 
 kubectl rollout status deployment/nebula-worker --timeout=180s
 kubectl rollout status deployment/nebula-cli --timeout=120s
@@ -392,12 +449,23 @@ RTRACKER_PID=$!
     # podManagementPolicy: Parallel does NOT change that — it governs creation
     # and scaling only. A blocking delete is used deliberately; with
     # --wait=false the readiness poll below can pass against the old pods.
-    kubectl delete pod -n kafka -l app=kafka-tcp-bridge
-    BRIDGE_REPLICAS=$(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.spec.replicas}')
-    for _ in $(seq 1 120); do
-        READY=$(kubectl get statefulset kafka-tcp-bridge -n kafka -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
-        [ "${READY:-0}" = "$BRIDGE_REPLICAS" ] && break
-        sleep 2
+    # Same reasoning per set in multi-query mode: every set's consumers were
+    # assigned against the old topic and must re-assign against the new one.
+    BRIDGE_SETS=("kafka-tcp-bridge")
+    if [ "$MULTI" = true ]; then
+        BRIDGE_SETS=()
+        for sl in "${QUERY_SLUGS[@]}"; do BRIDGE_SETS+=("kafka-tcp-bridge-${sl}"); done
+    fi
+    for sts in "${BRIDGE_SETS[@]}"; do
+        kubectl delete pod -n kafka -l "app=${sts}"
+    done
+    for sts in "${BRIDGE_SETS[@]}"; do
+        BRIDGE_REPLICAS=$(kubectl get statefulset "$sts" -n kafka -o jsonpath='{.spec.replicas}')
+        for _ in $(seq 1 120); do
+            READY=$(kubectl get statefulset "$sts" -n kafka -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+            [ "${READY:-0}" = "$BRIDGE_REPLICAS" ] && break
+            sleep 2
+        done
     done
     [ "${READY:-0}" = "$BRIDGE_REPLICAS" ] || { echo "only ${READY:-0}/${BRIDGE_REPLICAS} bridge replicas Ready"; exit 1; }
 ) > /tmp/nes-topic-reset.log 2>&1 &
@@ -410,6 +478,12 @@ wait "$TOPIC_PID"    || { echo "ERROR: topic/bridge reset failed:"; cat /tmp/nes
 # connect. The Deployment uses strategy Recreate, but a terminating pod can
 # still briefly back the Service, which would point the sink at a dying pod.
 for _ in $(seq 1 30); do
+    if [ "$MULTI" = true ]; then
+        # One pod per query's rtracker; ready when all of them are.
+        RTRACKER_PODS=$(kubectl get pod -l 'app in ('"$(IFS=,; echo "${QUERY_SLUGS[*]/#/rtracker-nebula-}")"')' \
+                            --no-headers 2>/dev/null | grep -c Running || echo 0)
+        [ "$RTRACKER_PODS" = "${#QUERY_SLUGS[@]}" ] && break
+    fi
     RTRACKER_PODS=$(kubectl get pod -l app=rtracker-nebula --no-headers 2>/dev/null | wc -l)
     [ "$RTRACKER_PODS" = "1" ] && break
     sleep 2
@@ -439,6 +513,32 @@ PREP_DONE_EPOCH=$(date +%s)
 # ---------------------------------------------------------------------------
 # Deploy the query under test
 # ---------------------------------------------------------------------------
+# All queries are registered before datagen starts, so every one of them sees
+# the stream from the first record. A query registered later would miss the
+# opening burst and its latency would not be comparable with the others or with
+# the single-query baselines.
+QUERY_IDS=()
+QUERY_FILES_REMOTE=()
+if [ "$MULTI" = true ]; then
+    for q in "${QUERY_FILES[@]}"; do
+        echo "Submitting query $q..."
+        RAW="$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/multiquery/${q}" start)"
+        echo "$RAW"
+        QID=$(echo "$RAW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["query_id"])' 2>/dev/null || true)
+        [ -z "$QID" ] && QID=$(echo "$RAW" | grep -oP '"query_id"\s*:\s*"\K[^"]+' || true)
+        [ -z "$QID" ] && QID=$(echo "$RAW" | awk 'NF{line=$0} END{print line}')
+        [ -z "$QID" ] && { echo "ERROR: could not parse query_id for $q."; exit 1; }
+        QUERY_IDS+=("$QID")
+        QUERY_FILES_REMOTE+=("/catalog/multiquery/${q}")
+        echo "  query id: $QID"
+    done
+    QUERY_ID="${QUERY_IDS[0]}"
+    echo "All ${#QUERY_IDS[@]} queries registered before load starts."
+    QUERY_READY_EPOCH=$(date +%s)
+    sleep 5
+    start_timeline_logging
+    start_resource_logging
+else
 echo "Submitting query $QUERY_FILE..."
 RAW_OUT=$(kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" start)
 echo "$RAW_OUT"
@@ -449,6 +549,8 @@ QUERY_ID=$(echo "$RAW_OUT" | python3 -c 'import json,sys; print(json.load(sys.st
 [ -z "$QUERY_ID" ] && QUERY_ID=$(echo "$RAW_OUT" | awk 'NF{line=$0} END{print line}')
 [ -z "$QUERY_ID" ] && { echo "ERROR: could not parse query_id from nes-cli output above."; exit 1; }
 echo "Query id: $QUERY_ID"
+QUERY_IDS=("$QUERY_ID")
+QUERY_FILES_REMOTE=("/catalog/${QUERY_FILE}")
 QUERY_READY_EPOCH=$(date +%s)
 
 # nes-cli start is synchronous from the CLI's point of view (it exits once the
@@ -459,6 +561,7 @@ sleep 5
 # period as well as the burst.
 start_timeline_logging
 start_resource_logging
+fi
 
 # ---------------------------------------------------------------------------
 # Load generation
@@ -610,7 +713,17 @@ progress_bar "$OBSERVE_SECONDS"
 #     completes at duration + CSV-load, well after the last record is consumed.
 # Lag is still recorded, as a cross-check, but the log is what decides.
 # ---------------------------------------------------------------------------
-RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
+if [ "$MULTI" = true ]; then
+    # In multi-query mode the drain gate watches the FIRST query's rtracker as a
+    # proxy for the pipeline going quiet. All queries share one datagen, so they
+    # stop receiving at the same time; per-query completeness is verified from
+    # each log's own size when they are collected below.
+    RTRACKER_POD=$(kubectl get pod -l "app=rtracker-nebula-${QUERY_SLUGS[0]}" -o jsonpath='{.items[0].metadata.name}')
+    LATENCY_REMOTE_WATCH="/app/latency-logs/latency_output_${QUERY_SLUGS[0]}.log"
+else
+    RTRACKER_POD=$(kubectl get pod -l app=rtracker-nebula -o jsonpath='{.items[0].metadata.name}')
+    LATENCY_REMOTE_WATCH=/app/latency-logs/latency_output.log
+fi
 DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-240}
 LOG_STABLE_SECONDS=${LOG_STABLE_SECONDS:-45}
 echo "Waiting for output to stop (log stable for ${LOG_STABLE_SECONDS}s, timeout ${DRAIN_TIMEOUT}s)..."
@@ -619,7 +732,7 @@ DRAINED=false
 LAST_SIZE=-1
 STABLE_SINCE=$(date +%s)
 while [ $(( $(date +%s) - DRAIN_START )) -lt "$DRAIN_TIMEOUT" ]; do
-    SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s /app/latency-logs/latency_output.log 2>/dev/null || echo "$LAST_SIZE")
+    SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE_WATCH" 2>/dev/null || echo "$LAST_SIZE")
     if [ "$SIZE" != "$LAST_SIZE" ]; then
         LAST_SIZE="$SIZE"
         STABLE_SINCE=$(date +%s)
@@ -698,6 +811,30 @@ echo "Collecting results..."
 # status. The size is read before and after the copy; output has been stable
 # for the drain window by this point, so the two normally agree, and accepting
 # either bound keeps a still-growing file from failing the run spuriously.
+if [ "$MULTI" = true ]; then
+    # One log per query, from that query's own rtracker. The generator gave each
+    # sink its own pod and its own file name, which is what makes per-query
+    # latency separable after the fact.
+    for idx in "${!QUERY_SLUGS[@]}"; do
+        sl="${QUERY_SLUGS[$idx]}"
+        pod=$(kubectl get pod -l "app=rtracker-nebula-${sl}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+        if [ -z "$pod" ]; then
+            echo "  WARNING: no rtracker pod for ${sl}; its latency log is missing."
+            continue
+        fi
+        remote="/app/latency-logs/latency_output_${sl}.log"
+        before=$(kubectl exec "$pod" -- stat -c %s "$remote" 2>/dev/null || echo "")
+        kubectl cp --retries=5 "$pod":"$remote" "$LATENCY_DIR/latency_output_${sl}.log"
+        local_bytes=$(stat -c %s "$LATENCY_DIR/latency_output_${sl}.log" 2>/dev/null || echo 0)
+        echo "  ${QUERY_NAMES[$idx]} -> latency_output_${sl}.log (${local_bytes} bytes, pod reported ${before:-?})"
+        if [ -n "$before" ] && [ "$local_bytes" -lt "$before" ]; then
+            echo "  WARNING: ${sl} log copied short (${local_bytes} < ${before}) — tail may be truncated."
+        fi
+    done
+fi
+if [ "$MULTI" = true ]; then
+    echo "Per-query latency logs collected above; skipping the single-query copy."
+else
 LATENCY_REMOTE=/app/latency-logs/latency_output.log
 REMOTE_BYTES_BEFORE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE" 2>/dev/null || echo "")
 kubectl cp --retries=5 "$RTRACKER_POD":"$LATENCY_REMOTE" "$LATENCY_DIR/latency_output.log"
@@ -712,15 +849,32 @@ if [ -n "$REMOTE_BYTES_AFTER" ] \
     exit 1
 fi
 
+fi
+
 PY=venv/bin/python3
 [ -x "$PY" ] || PY=python3
 
-"$PY" ./latency-plotter.py --summary \
-    "$LATENCY_DIR/latency_output.log" \
-    -o "$PLOTS_DIR/latency_plot_${TIMESTAMP}.png" || true
+if [ "$MULTI" = true ]; then
+    # One summary plot per query, named by slug so they sit beside the logs.
+    for sl in "${QUERY_SLUGS[@]}"; do
+        [ -s "$LATENCY_DIR/latency_output_${sl}.log" ] || continue
+        "$PY" ./latency-plotter.py --summary \
+            "$LATENCY_DIR/latency_output_${sl}.log" \
+            -o "$PLOTS_DIR/latency_plot_${sl}_${TIMESTAMP}.png" || true
+    done
+else
+    "$PY" ./latency-plotter.py --summary \
+        "$LATENCY_DIR/latency_output.log" \
+        -o "$PLOTS_DIR/latency_plot_${TIMESTAMP}.png" || true
+fi
 
-echo "Stopping query..."
-kubectl exec deploy/nebula-cli -- nes-cli -t "/catalog/${QUERY_FILE}" stop "$QUERY_ID" || true
+echo "Stopping ${#QUERY_IDS[@]} quer$([ ${#QUERY_IDS[@]} -eq 1 ] && echo y || echo ies)..."
+for idx in "${!QUERY_IDS[@]}"; do
+    [ -n "${QUERY_IDS[$idx]:-}" ] || continue
+    kubectl exec deploy/nebula-cli -- nes-cli \
+        -t "${QUERY_FILES_REMOTE[$idx]}" stop "${QUERY_IDS[$idx]}" || true
+done
+QUERY_IDS=()
 QUERY_ID=""
 kubectl delete job nebula-datagen-run --ignore-not-found
 
