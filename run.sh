@@ -880,7 +880,12 @@ if [ "$MULTI" = true ]; then
         fi
         remote="/app/latency-logs/latency_output_${sl}.log"
         before=$(kubectl exec "$pod" -- stat -c %s "$remote" 2>/dev/null || echo "")
-        kubectl cp --retries=5 "$pod":"$remote" "$LATENCY_DIR/latency_output_${sl}.log"
+        # `|| true`: kubectl cp can exit non-zero on a large transfer even when
+        # the file arrives whole (Q3's 998MB copy did exactly that), and under
+        # set -e that aborted the run AFTER the data was safely on disk. The
+        # size comparison below is the real check, matching how the
+        # single-query path validates its copy.
+        kubectl cp --retries=5 "$pod":"$remote" "$LATENCY_DIR/latency_output_${sl}.log" || true
         local_bytes=$(stat -c %s "$LATENCY_DIR/latency_output_${sl}.log" 2>/dev/null || echo 0)
         echo "  ${QUERY_NAMES[$idx]} -> latency_output_${sl}.log (${local_bytes} bytes, pod reported ${before:-?})"
         if [ -n "$before" ] && [ "$local_bytes" -lt "$before" ]; then
