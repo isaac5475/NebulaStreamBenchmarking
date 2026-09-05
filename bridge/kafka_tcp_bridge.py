@@ -28,6 +28,15 @@ COMMIT_INTERVAL_SECONDS = float(os.environ.get("COMMIT_INTERVAL_SECONDS", "2.0")
 # client and close the real NES connection, and the data path would be torn
 # down on the probe interval.
 READY_FILE = os.environ.get("READY_FILE", "/tmp/kafka-tcp-bridge-ready")
+# Distinguishes one bridge SET from another when several run side by side, one
+# per concurrent query. A bridge serves exactly one TCP client (see accept_loop:
+# a second connection replaces the first), so concurrent queries cannot share a
+# set -- each needs its own. Without this the group id derived from the
+# partition alone would collide across sets: every set's partition-0 bridge
+# would commit offsets into the same group, making Kafka-side consumer telemetry
+# meaningless. Assignment is manual and always starts at OFFSET_BEGINNING, so
+# the collision does not change what is read, only what is reported.
+BRIDGE_SET = os.environ.get("BRIDGE_SET", "")
 
 _conn_lock = threading.Lock()
 _conn = None
@@ -65,7 +74,8 @@ def main():
 
     consumer = Consumer({
         "bootstrap.servers": BROKERS,
-        "group.id": f"kafka-tcp-bridge-partition-{partition}",
+        "group.id": (f"kafka-tcp-bridge-{BRIDGE_SET}-partition-{partition}"
+                     if BRIDGE_SET else f"kafka-tcp-bridge-partition-{partition}"),
         "enable.auto.commit": False,
     })
     tp = TopicPartition(TOPIC, partition, OFFSET_BEGINNING)

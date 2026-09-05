@@ -1,0 +1,89 @@
+# Adapted from luftdaten-flink/k8s/RTrackerConfig.yaml and NS's own
+# config/rtracker/rtracker-config-q2.yaml (used by compose). Paths are made
+# container-absolute (/app/...) to match how RtrackerNebulaDeployment.yaml
+# mounts the latency-logs volume.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rtracker-config-q2
+  namespace: default
+data:
+  rtracker-config-q2.yaml: |
+    connection:
+      type: tcp
+      host: 0.0.0.0
+      port: 9001
+      backlog: 64
+      read_buffer_bytes: 4096
+
+    processing:
+      latency_worker_threads: 16
+      spool_file: /app/latency-logs/timestamped_tuples.log
+      latency_output_file: /app/latency-logs/latency_output_q2.log
+      print_to_terminal: true
+---
+# Adapted from luftdaten-flink/k8s/RTrackerDeployment.yaml. Named
+# rtracker-nebula-q2 (not rtracker) to match SINK_HOST in .env.example and the
+# TCP sink host already hardcoded in every Q1-Q5 query YAML.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rtracker-nebula-q2
+spec:
+  replicas: 1
+  # Recreate, not the default RollingUpdate. run.sh restarts this Deployment
+  # before every query so each query gets a fresh latency_output.log, and the
+  # log lives on a hostPath shared by every replica. Under RollingUpdate the
+  # new pod starts while the old one is still terminating, truncates the file
+  # the old pod still holds an fd on, and the two then interleave writes into
+  # it -- so the beginning of a query's trace could contain the tail of the
+  # previous query's.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rtracker-nebula-q2
+  template:
+    metadata:
+      labels:
+        app: rtracker-nebula-q2
+    spec:
+      containers:
+        - name: rtracker-nebula-q2
+          image: nebula-rtracker:local
+          ports:
+            - containerPort: 9001
+          volumeMounts:
+            - mountPath: /app/config.yaml
+              subPath: rtracker-config-q2.yaml
+              name: config
+
+            - mountPath: /app/latency-logs
+              name: data
+      volumes:
+        - name: config
+          configMap:
+            name: rtracker-config-q2
+
+        - name: data
+          # Path on the Minikube node, not on the developer host. The previous
+          # value (/home/murat/BA/NS/latency-logs) was a leftover from another
+          # machine -- it happened to work only because DirectoryOrCreate
+          # silently created it inside the node. run.sh pre-creates and chmods
+          # this alongside the other hostPaths it manages.
+          hostPath:
+            path: /home/docker/latency-logs
+            type: DirectoryOrCreate
+---
+# Adapted from luftdaten-flink/k8s/RTrackerService.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rtracker-nebula-q2
+spec:
+  selector:
+      app: rtracker-nebula-q2
+  ports:
+    - port: 9001
+      targetPort: 9000
+      protocol: TCP

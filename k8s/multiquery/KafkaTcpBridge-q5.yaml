@@ -1,0 +1,94 @@
+# One bridge replica per Kafka partition: replica ordinal N is assigned
+# partition N (see bridge/kafka_tcp_bridge.py:resolve_partition), and each
+# replica gets a stable per-pod DNS name via the headless Service below so
+# it can be addressed individually as a NES physical TCP source.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka-tcp-bridge-q5
+  namespace: kafka
+spec:
+  serviceName: kafka-tcp-bridge-q5
+  replicas: 8
+  # podManagementPolicy only governs *creation/scaling* order -- it does NOT
+  # apply to rolling updates. `kubectl rollout restart statefulset/...` walks
+  # the pods one at a time regardless, which cost ~6-8 minutes per query.
+  # run.sh therefore restarts the replicas by deleting all 8 pods at once
+  # (see "Restarting kafka-tcp-bridge-q5" there); Parallel is what makes the
+  # controller recreate them concurrently instead of ordinal-by-ordinal.
+  podManagementPolicy: Parallel
+  # No rollingUpdate.maxUnavailable here on purpose: the
+  # MaxUnavailableStatefulSet feature gate is still alpha and off by default,
+  # so an API server that does not have it enabled silently drops the field
+  # rather than rejecting it -- it would read as a fix while changing nothing.
+  # run.sh gets its parallel restart by deleting all pods at once instead,
+  # which needs no feature gate.
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: kafka-tcp-bridge-q5
+  template:
+    metadata:
+      labels:
+        app: kafka-tcp-bridge-q5
+    spec:
+      # Nothing to flush on shutdown -- the consumer has auto-commit off and
+      # only commits for external lag visibility. The default 30s grace period
+      # was pure dead time multiplied by 8 replicas on every restart.
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: bridge
+          image: kafka-tcp-bridge-q5:local
+          ports:
+            - containerPort: 9100
+              name: tcp
+          env:
+            - name: KAFKA_BROKERS
+              value: my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+            - name: BRIDGE_SET
+              value: "q5"
+            - name: KAFKA_TOPIC
+              value: bid-nebula
+            - name: TCP_PORT
+              value: "9100"
+          # Without a probe, a bridge pod counts as Ready the instant its
+          # container process starts -- before consumer.assign() has run and
+          # before the listening socket exists -- so run.sh could submit the
+          # query against replicas that cannot yet accept the worker's TCP
+          # connection.
+          #
+          # This MUST NOT be a tcpSocket probe. bridge/kafka_tcp_bridge.py
+          # serves a single client and its accept loop closes the previous
+          # connection whenever a new one arrives, so every probe connect would
+          # tear down the live NebulaStream data connection. The bridge instead
+          # touches READY_FILE once the consumer is assigned and the socket is
+          # listening, and removes it on shutdown.
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/kafka-tcp-bridge-q5-ready"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-tcp-bridge-q5
+  namespace: kafka
+spec:
+  clusterIP: None
+  selector:
+    app: kafka-tcp-bridge-q5
+  ports:
+    - port: 9100
+      targetPort: 9100
+      name: tcp
