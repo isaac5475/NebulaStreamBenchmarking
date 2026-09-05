@@ -30,6 +30,12 @@ import os
 import matplotlib
 
 matplotlib.use("Agg")
+
+# matplotlib defaults to Type 3 fonts in PDF output, which many thesis
+# repositories and publishers reject outright, and whose text often cannot be
+# selected or searched in the final document. 42 = TrueType.
+matplotlib.rcParams["pdf.fonttype"] = 42
+matplotlib.rcParams["ps.fonttype"] = 42
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -76,12 +82,23 @@ def main():
     ap.add_argument("--data-rate", type=float, default=None, help="records per period")
     ap.add_argument("--distribution", type=float, default=None,
                     help="share of the period the burst occupies (e.g. 0.3)")
+    ap.add_argument("--width-pt", type=float, default=None,
+                    help="LaTeX \\textwidth in TeX points (print it with \\the\\textwidth). "
+                         "Renders the figure at exactly that width so \\includegraphics"
+                         "[width=\\linewidth] scales by 1.0 and the fonts keep their nominal pt size.")
+    ap.add_argument("--height-in", type=float, default=2.4,
+                    help="figure height in inches, used with --width-pt")
     ap.add_argument("--title", default=None)
     args = ap.parse_args()
 
     edges, rate, span, total = load_rate(args.csv, args.bin_seconds)
 
-    fig, ax = plt.subplots(figsize=(9, 3.4))
+    # 72.27 TeX points per inch (not 72 -- that is the PostScript point).
+    if args.width_pt:
+        figsize = (args.width_pt / 72.27, args.height_in)
+    else:
+        figsize = (9, 3.4)
+    fig, ax = plt.subplots(figsize=figsize)
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
 
@@ -144,9 +161,12 @@ def main():
     ax.legend(fontsize=7.5, loc="upper right", frameon=False, labelcolor=INK_MUTED, ncol=2)
 
     fig.tight_layout()
-    fig.savefig(args.output, dpi=300, bbox_inches="tight",
-                facecolor=fig.get_facecolor())
-    print(f"wrote {args.output}")
+    if args.width_pt:
+        fig.savefig(args.output, dpi=300, facecolor=fig.get_facecolor())
+    else:
+        fig.savefig(args.output, dpi=300, bbox_inches="tight",
+                    facecolor=fig.get_facecolor())
+    print(f"wrote {args.output}  ({figsize[0]:.4f} x {figsize[1]:.4f} in)")
     print(f"  span {span:.0f}s, {total:,.0f} tuples, peak {rate.max():,.0f}/s, "
           f"mean over span {total/span:,.0f}/s")
     silent = float((rate == 0).sum()) * args.bin_seconds
