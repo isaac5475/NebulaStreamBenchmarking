@@ -87,7 +87,15 @@ def build_bridge(sl, partitions):
     # and every group id would have carried the escapes.
     def inject(m):
         indent = m.group(2)
-        return f'\n{indent}- name: BRIDGE_SET\n{indent}  value: "{sl}"{m.group(1)}'
+        # READY_FILE as well as BRIDGE_SET: rename() rewrites the readiness
+        # probe's path (kafka-tcp-bridge-ready -> kafka-tcp-bridge-q1-ready)
+        # because it matches on a word boundary, but the container writes
+        # READY_FILE's default and the probe then never passes -- 0/8 Ready
+        # forever, with the bridge itself perfectly healthy. Setting the env var
+        # makes the container write the path the probe actually checks.
+        return (f'\n{indent}- name: BRIDGE_SET\n{indent}  value: "{sl}"'
+                f'\n{indent}- name: READY_FILE'
+                f'\n{indent}  value: "/tmp/kafka-tcp-bridge-{sl}-ready"{m.group(1)}')
 
     text = re.sub(r"(\n(\s+)- name: KAFKA_TOPIC\n)", inject, text, count=1)
     return text.rstrip("\n") + "\n"

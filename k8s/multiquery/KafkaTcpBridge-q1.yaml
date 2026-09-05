@@ -48,6 +48,8 @@ spec:
               value: my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
             - name: BRIDGE_SET
               value: "q1"
+            - name: READY_FILE
+              value: "/tmp/kafka-tcp-bridge-q1-ready"
             - name: KAFKA_TOPIC
               value: bid-nebula
             - name: TCP_PORT
