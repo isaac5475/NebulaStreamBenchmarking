@@ -20,11 +20,11 @@ spec:
           stdin: true
           resources:
             requests:
-              memory: "4096Mi"
-              cpu: "4"
+              memory: "16384Mi"
+              cpu: "16"
             limits:
-              memory: "4096Mi"
-              cpu: "4"
+              memory: "16384Mi"
+              cpu: "16"
           ports:
             - containerPort: 9090
             - containerPort: 8080
