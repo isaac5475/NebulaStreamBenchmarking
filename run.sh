@@ -427,9 +427,22 @@ if [ "${RESTART_WORKER_BETWEEN_QUERIES:-false}" = "true" ]; then
     kubectl rollout status deployment/nebula-worker --timeout=180s
 fi
 
+# Each query's rtracker is restarted so its latency log starts empty. In
+# multi-query mode there is no shared rtracker-nebula deployment to restart --
+# only the per-query ones -- and targeting the shared name failed the run
+# before the first query was even submitted.
 (
-    kubectl rollout restart deployment/rtracker-nebula
-    kubectl rollout status deployment/rtracker-nebula --timeout=180s
+    if [ "$MULTI" = true ]; then
+        for sl in "${QUERY_SLUGS[@]}"; do
+            kubectl rollout restart "deployment/rtracker-nebula-${sl}"
+        done
+        for sl in "${QUERY_SLUGS[@]}"; do
+            kubectl rollout status "deployment/rtracker-nebula-${sl}" --timeout=180s
+        done
+    else
+        kubectl rollout restart deployment/rtracker-nebula
+        kubectl rollout status deployment/rtracker-nebula --timeout=180s
+    fi
 ) > /tmp/nes-rtracker-restart.log 2>&1 &
 RTRACKER_PID=$!
 
