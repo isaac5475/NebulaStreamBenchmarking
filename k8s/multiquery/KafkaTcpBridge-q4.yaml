@@ -39,7 +39,7 @@ spec:
       terminationGracePeriodSeconds: 2
       containers:
         - name: bridge
-          image: kafka-tcp-bridge-q4:local
+          image: kafka-tcp-bridge:local
           ports:
             - containerPort: 9100
               name: tcp

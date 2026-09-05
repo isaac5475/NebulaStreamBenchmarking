@@ -72,6 +72,13 @@ def rename(text, mapping):
 def build_bridge(sl, partitions):
     text = BRIDGE_TEMPLATE.read_text() + "\n---\n" + BRIDGE_SVC_TEMPLATE.read_text()
     text = rename(text, {"kafka-tcp-bridge": f"kafka-tcp-bridge-{sl}"})
+    # rename() matches on a word boundary, which also caught the IMAGE
+    # reference: `image: kafka-tcp-bridge:local` became
+    # `kafka-tcp-bridge-q1:local`, an image that does not exist, and all 16
+    # bridge pods sat in ImagePullBackOff. The image is one shared build for
+    # every set -- only the Kubernetes object names are per-set.
+    text = re.sub(rf"image:\s*kafka-tcp-bridge-{re.escape(sl)}:",
+                  "image: kafka-tcp-bridge:", text)
     text = re.sub(r"replicas:\s*\d+", f"replicas: {partitions}", text)
     # BRIDGE_SET keeps this set's consumer group ids distinct from every other
     # set's. Injected next to KAFKA_TOPIC, which every bridge container defines.
@@ -94,6 +101,10 @@ def build_rtracker(sl, port):
         "rtracker-nebula": f"rtracker-nebula-{sl}",
         "rtracker-config": f"rtracker-config-{sl}",
     })
+    # Same image hazard as the bridge: the build is shared, the object names
+    # are not.
+    text = re.sub(rf"image:\s*nebula-rtracker-{re.escape(sl)}:",
+                  "image: nebula-rtracker:", text)
     # Distinct listener AND distinct log file: the log path is what makes the
     # per-query latency separable after the run.
     text = re.sub(r"port:\s*9000", f"port: {port}", text)
