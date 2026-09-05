@@ -85,5 +85,5 @@ spec:
       app: rtracker-nebula-q3
   ports:
     - port: 9002
-      targetPort: 9000
+      targetPort: 9002
       protocol: TCP

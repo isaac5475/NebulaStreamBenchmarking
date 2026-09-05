@@ -115,9 +115,14 @@ def build_rtracker(sl, port):
                   "image: nebula-rtracker:", text)
     # Distinct listener AND distinct log file: the log path is what makes the
     # per-query latency separable after the run.
-    text = re.sub(r"port:\s*9000", f"port: {port}", text)
-    text = re.sub(r"- port:\s*9000", f"- port: {port}", text)
-    text = re.sub(r"containerPort:\s*9000", f"containerPort: {port}", text)
+    # Case-INSENSITIVE and covering every spelling. The first version used a
+    # lowercase "port:" pattern, which rewrote `port:` but skipped
+    # `targetPort:`; the Service then accepted on 9002 and forwarded to 9000
+    # where nothing listened, and the query died with "Connection refused"
+    # against an endpoint that was demonstrably Ready. Q1 masked it entirely,
+    # because its port IS 9000 and the mismatch is invisible there.
+    text = re.sub(r"(?i)(\btarget[Pp]ort|\bcontainer[Pp]ort|\bport):\s*9000",
+                  lambda m: f"{m.group(1)}: {port}", text)
     text = text.replace("/app/latency-logs/latency_output.log",
                         f"/app/latency-logs/latency_output_{sl}.log")
     return text.rstrip("\n") + "\n"
