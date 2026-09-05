@@ -788,7 +788,23 @@ DRAINED=false
 LAST_SIZE=-1
 STABLE_SINCE=$(date +%s)
 while [ $(( $(date +%s) - DRAIN_START )) -lt "$DRAIN_TIMEOUT" ]; do
-    SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE_WATCH" 2>/dev/null || echo "$LAST_SIZE")
+    # Sum every query's log, not just the first one's. Watching one sink is
+    # not sufficient when several are still receiving: the first query can go
+    # quiet while another is still draining, and collection would then copy a
+    # file that is still growing -- which is how Q3's copy came up 812KB short.
+    # A sum is stable only when every contributing log is stable.
+    if [ "$MULTI" = true ]; then
+        SIZE=0
+        for _sl in "${QUERY_SLUGS[@]}"; do
+            _pod=$(kubectl get pod -l "app=rtracker-nebula-${_sl}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+            [ -n "$_pod" ] || continue
+            _sz=$(kubectl exec "$_pod" -- stat -c %s "/app/latency-logs/latency_output_${_sl}.log" 2>/dev/null || echo 0)
+            SIZE=$(( SIZE + ${_sz:-0} ))
+        done
+        [ "$SIZE" -eq 0 ] && SIZE="$LAST_SIZE"
+    else
+        SIZE=$(kubectl exec "$RTRACKER_POD" -- stat -c %s "$LATENCY_REMOTE_WATCH" 2>/dev/null || echo "$LAST_SIZE")
+    fi
     if [ "$SIZE" != "$LAST_SIZE" ]; then
         LAST_SIZE="$SIZE"
         STABLE_SINCE=$(date +%s)
@@ -887,9 +903,19 @@ if [ "$MULTI" = true ]; then
         # single-query path validates its copy.
         kubectl cp --retries=5 "$pod":"$remote" "$LATENCY_DIR/latency_output_${sl}.log" || true
         local_bytes=$(stat -c %s "$LATENCY_DIR/latency_output_${sl}.log" 2>/dev/null || echo 0)
-        echo "  ${QUERY_NAMES[$idx]} -> latency_output_${sl}.log (${local_bytes} bytes, pod reported ${before:-?})"
-        if [ -n "$before" ] && [ "$local_bytes" -lt "$before" ]; then
-            echo "  WARNING: ${sl} log copied short (${local_bytes} < ${before}) — tail may be truncated."
+        after=$(kubectl exec "$pod" -- stat -c %s "$remote" 2>/dev/null || echo "")
+        # One retry when the copy is short of what the pod holds NOW. The sink
+        # is quiet by this point (the drain gate sums every log), so a second
+        # attempt gets the whole file rather than chasing a moving target.
+        if [ -n "$after" ] && [ "$local_bytes" -lt "$after" ]; then
+            echo "  ${sl}: copy short (${local_bytes} of ${after}); retrying once..."
+            kubectl cp --retries=5 "$pod":"$remote" "$LATENCY_DIR/latency_output_${sl}.log" || true
+            local_bytes=$(stat -c %s "$LATENCY_DIR/latency_output_${sl}.log" 2>/dev/null || echo 0)
+            after=$(kubectl exec "$pod" -- stat -c %s "$remote" 2>/dev/null || echo "$after")
+        fi
+        echo "  ${QUERY_NAMES[$idx]} -> latency_output_${sl}.log (${local_bytes} bytes, pod holds ${after:-?})"
+        if [ -n "$after" ] && [ "$local_bytes" -lt "$after" ]; then
+            echo "  WARNING: ${sl} log still short (${local_bytes} < ${after}) — tail is truncated."
         fi
     done
 fi
