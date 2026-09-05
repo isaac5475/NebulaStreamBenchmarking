@@ -505,13 +505,30 @@ done
 # kubectl rollout status only confirms pod readiness, not that kube-proxy has
 # finished wiring the Service endpoint. Without this a query submitted right
 # after the restart can hit "Connection refused" opening its sink.
-RTRACKER_EP=""
-for _ in $(seq 1 30); do
-    RTRACKER_EP=$(kubectl get endpoints rtracker-nebula -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null)
-    [ -n "$RTRACKER_EP" ] && break
-    sleep 1
+# In multi-query mode there is no shared rtracker-nebula Service, so checking
+# that name found nothing, warned, and carried on -- leaving the per-query
+# rtrackers unchecked. Q3's sink then lost the race and the query died with
+# "Could not connect to: rtracker-nebula-q3:9002. Connection refused" while Q1,
+# whose rtracker happened to be ready, ran fine. Every sink a query will open
+# has to be verified, not just one.
+RTRACKER_SERVICES=("rtracker-nebula")
+if [ "$MULTI" = true ]; then
+    RTRACKER_SERVICES=()
+    for sl in "${QUERY_SLUGS[@]}"; do RTRACKER_SERVICES+=("rtracker-nebula-${sl}"); done
+fi
+for svc in "${RTRACKER_SERVICES[@]}"; do
+    RTRACKER_EP=""
+    for _ in $(seq 1 30); do
+        RTRACKER_EP=$(kubectl get endpoints "$svc" -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null)
+        [ -n "$RTRACKER_EP" ] && break
+        sleep 1
+    done
+    if [ -z "$RTRACKER_EP" ]; then
+        echo "ERROR: $svc has no ready Service endpoint after 30s; its query's sink would fail."
+        exit 1
+    fi
+    echo "  $svc endpoint ready at $RTRACKER_EP"
 done
-[ -z "$RTRACKER_EP" ] && echo "WARNING: rtracker-nebula has no ready Service endpoint — the sink connection may fail."
 echo "rtracker restarted (pods: ${RTRACKER_PODS:-?}, endpoint ${RTRACKER_EP:-none}) and topic '$KAFKA_TOPIC' recreated empty."
 
 # Measurement-hygiene check: the Flink side of the thesis shares this cluster.
@@ -544,8 +561,34 @@ if [ "$MULTI" = true ]; then
         QUERY_IDS+=("$QID")
         QUERY_FILES_REMOTE+=("/catalog/multiquery/${q}")
         echo "  query id: $QID"
+        # nes-cli start prints a codename that is NOT unique per query in this
+        # build -- two submissions returned the same "wild_quarter" -- so the id
+        # it yields cannot address a specific query for status or stop. The
+        # authoritative identifier is local_query_id from `status`, captured
+        # after all submissions below.
     done
     QUERY_ID="${QUERY_IDS[0]}"
+    # Replace the codenames with the real per-query ids, and fail loudly if any
+    # query did not reach Running: a Failed query still occupies its slot and
+    # would otherwise be measured as silence.
+    STATUS_JSON=$(kubectl exec deploy/nebula-cli -- nes-cli \
+        -t "${QUERY_FILES_REMOTE[0]}" status 2>/dev/null || echo '[]')
+    mapfile -t REAL_IDS < <(echo "$STATUS_JSON" | python3 -c '
+import json,sys
+try: qs=json.load(sys.stdin)
+except Exception: qs=[]
+for q in qs: print(q.get("local_query_id",""), q.get("query_status",""))' )
+    RUNNING=0
+    for line in "${REAL_IDS[@]}"; do
+        [ -n "$line" ] || continue
+        echo "  registered: $line"
+        case "$line" in *Running*) RUNNING=$((RUNNING+1)) ;; esac
+    done
+    if [ "$RUNNING" -ne "${#QUERY_FILES[@]}" ]; then
+        echo "ERROR: ${RUNNING}/${#QUERY_FILES[@]} queries reached Running."
+        echo "       A failed query is not measurable; check the worker log for its sink error."
+        exit 1
+    fi
     echo "All ${#QUERY_IDS[@]} queries registered before load starts."
     QUERY_READY_EPOCH=$(date +%s)
     sleep 5
