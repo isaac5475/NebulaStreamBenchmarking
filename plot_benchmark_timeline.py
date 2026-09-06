@@ -286,15 +286,33 @@ def main():
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
+    # A concurrent run holds one log per query instead of a single
+    # latency_output.log. Offered load, CPU and memory are properties of the
+    # shared worker, so the right figure is the single-query one with several
+    # latency series rather than N separate figures: it shows every query
+    # against the infrastructure they are all contending for.
     latency_path = find_latency_log(run_dir)
-    if latency_path is None:
+    per_query = [] if latency_path else sorted(run_dir.glob("latency_output_*.log*"))
+    if latency_path is None and not per_query:
         sys.exit(f"error: no latency_output.log(.gz) found in {run_dir}")
 
     metadata = load_run_metadata(run_dir)
 
-    trace = parse_latency_log(latency_path, name=run_dir.name)
-    if trace.count == 0:
-        sys.exit(f"error: no parseable lines in {latency_path}")
+    traces = []
+    if per_query:
+        for log in per_query:
+            slug = log.name[len("latency_output_"):].split(".")[0]
+            t = parse_latency_log(log, name=slug)
+            if t.count:
+                traces.append((slug, t))
+        if not traces:
+            sys.exit(f"error: no parseable lines in any of {len(per_query)} logs")
+        trace = max((t for _, t in traces), key=lambda t: t.count)
+    else:
+        trace = parse_latency_log(latency_path, name=run_dir.name)
+        if trace.count == 0:
+            sys.exit(f"error: no parseable lines in {latency_path}")
+        traces = [(run_dir.name, trace)]
 
     res, unmatched = load_resources(find_resources_csv(run_dir))
     for pod in unmatched:
@@ -377,8 +395,20 @@ def main():
 
     # --- latency ------------------------------------------------------------
     ax = axes[1 if has_kafka else 0]
-    ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
-    ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
+    if len(traces) > 1:
+        # p95 per query. Mean as well would be ten lines on one log axis; p95 is
+        # the series that shows contention, and the per-query summary plots
+        # beside this figure carry the full distribution.
+        for i, (slug, t) in enumerate(traces):
+            lt = bucket_latency(t, args.bucket_seconds, t0_ms)
+            ax.plot(lt["t"], lt["p95"], color=SERIES_COLORS[i % len(SERIES_COLORS)],
+                    linewidth=1.8, marker=WORKER_MARKERS[i % len(WORKER_MARKERS)],
+                    markersize=5, markevery=marker_every(len(lt), i, len(traces)),
+                    markeredgecolor="#ffffff", markeredgewidth=0.8,
+                    label=f"{slug} p95")
+    else:
+        ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
+        ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
     apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
                      ylabel="Latency (ms, log scale)")
     ax.set_yscale("log")
