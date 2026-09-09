@@ -422,9 +422,31 @@ fi
 
 kubectl rollout status deployment/nebula-worker --timeout=180s
 kubectl rollout status deployment/nebula-cli --timeout=120s
-if [ "${RESTART_WORKER_BETWEEN_QUERIES:-false}" = "true" ]; then
+# Default TRUE. A suite runs its queries back to back against one long-lived
+# Deployment, so without this the same worker process serves every query and
+# each one inherits the previous query's heap. That is not a hypothetical: in
+# benchmark_results/datarate_..._20260827_224839 one pod
+# (nebula-worker-564559f5c6-gl94p) served Q1, Q2, Q5 and Q3 in sequence. Q1
+# started on a fresh process at 159 Mi and grew to 1,078; Q2, Q5 and Q3 then
+# *started* at 950, 869 and 875 Mi. Their memory figures are mostly Q1's
+# residue, and the suite's 329% memory spread measures run order rather than
+# anything about the queries. Only Q1 and Q4 -- the two that happened to get a
+# fresh pod -- were attributable at all.
+#
+# rtracker below has always been restarted per query for exactly this reason
+# (a stale latency log); the worker carries far more state and was the one left
+# opt-in. CPU is a rate and does not accumulate, so only memory was corrupted,
+# which is why this survived several suites unnoticed.
+if [ "${RESTART_WORKER_BETWEEN_QUERIES:-true}" = "true" ]; then
     kubectl rollout restart deployment/nebula-worker
     kubectl rollout status deployment/nebula-worker --timeout=180s
+else
+    echo
+    echo "  !! RESTART_WORKER_BETWEEN_QUERIES=false — the worker is NOT being restarted."
+    echo "     Every query after the first inherits the previous query's heap, so"
+    echo "     per-query memory in this suite will not be attributable. Set it to true"
+    echo "     unless you are deliberately measuring carry-over."
+    echo
 fi
 
 # Each query's rtracker is restarted so its latency log starts empty. In
@@ -868,6 +890,14 @@ kubectl logs deploy/nebula-worker --tail=-1 > "$BENCHMARK_TIMELINE_DIR/nebula-wo
 kubectl get pods -o wide > "$BENCHMARK_TIMELINE_DIR/pods_at_end.txt" 2>&1 || true
 kubectl get pods -n kafka -o wide >> "$BENCHMARK_TIMELINE_DIR/pods_at_end.txt" 2>&1 || true
 WORKER_RESTARTS=$(kubectl get pod -l "$WORKER_POD_LABEL" -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null || echo "null")
+# Pod NAME and START TIME, not just the restart count. restartCount stays 0 when
+# one pod serves several queries in a row -- the container never restarted, it
+# just kept running -- so it cannot distinguish "fresh process" from "fourth
+# query on the same heap". Two consecutive queries reporting the same
+# worker_pod are sharing a process, and their memory figures are not
+# independent; analyze_all_results.py checks exactly this.
+WORKER_POD=$(kubectl get pod -l "$WORKER_POD_LABEL" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+WORKER_POD_START=$(kubectl get pod -l "$WORKER_POD_LABEL" -o jsonpath='{.items[0].status.startTime}' 2>/dev/null || echo "")
 
 echo "Collecting results..."
 # Only latency_output.log — timestamped_tuples.log is rtracker's internal spool
@@ -1005,6 +1035,9 @@ cat > "$METADATA_FILE" << EOF
   "drained": $DRAINED,
   "final_consumer_lag": ${FINAL_LAG:-null},
   "nebula_worker_restart_count": ${WORKER_RESTARTS:-null},
+  "nebula_worker_pod": $( [ -n "$WORKER_POD" ] && echo "\"$WORKER_POD\"" || echo null ),
+  "nebula_worker_pod_start": $( [ -n "$WORKER_POD_START" ] && echo "\"$WORKER_POD_START\"" || echo null ),
+  "restart_worker_between_queries": ${RESTART_WORKER_BETWEEN_QUERIES:-true},
 
   "datagen": {
     "data_rate_per_period": $DATAGEN_DATA_RATE,
