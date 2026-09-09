@@ -16,3 +16,11 @@ benchmark_results*/
 benchmark_timeline/
 plots/
 .claude/
+
+# Stray run output. run.sh writes these into the run directory, but a run
+# launched without --run-dir lands them in the repo root, where they then make
+# the tree dirty and run_all_queries.sh refuses to start the next suite.
+# Root-anchored: the per-query copies under benchmark_results/ are already
+# covered, and a nested config_snapshot elsewhere would be something else.
+/config_snapshot/
+/run_metadata/
