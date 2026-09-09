@@ -1,7 +1,24 @@
+# Mirrors Q2CoarseParticleDominanceFilterSPS30.java in luftdaten-flink:
+#
+#     if (reading.getP1() == 0) return false;
+#     double ratio = reading.getP0() / reading.getP1();
+#     return ratio < THRESHOLD;              // THRESHOLD = 0.9
+#
+# It did not, on two independent counts, and the two were self-cancelling
+# enough to look plausible: this query filtered on p2/p1 where Flink filters on
+# p0/p1 -- a different numerator column, CSV field 8 against field 9 -- and it
+# kept ratio > 0.9 where Flink keeps ratio < 0.9. The result was the
+# complementary predicate over a different pair of columns, and it showed up as
+# 26,724,564 output records against Flink's 7,034,991 on identical input. Any
+# cross-system comparison of Q2 before this change is meaningless.
+#
+# The guard differs in one harmless way: Flink excludes only p1 == 0, this
+# excludes p1 <= 0. P1 is a particulate mass concentration and cannot be
+# negative; the dataset carries no negative P1, so the two select the same rows.
 query: |
-  SELECT sensor_id, p1, p2, p2 / p1 as p2p1_ratio, datagenTimestamp 
+  SELECT sensor_id, p0, p1, p0 / p1 as p0p1_ratio, datagenTimestamp
   FROM SPS30_SOURCE
-  WHERE p1 > FLOAT64(0.0) AND p2 / p1 > FLOAT64(0.9)
+  WHERE p1 > FLOAT64(0.0) AND p0 / p1 < FLOAT64(0.9)
   INTO RESULTS
 
 sinks:
@@ -10,11 +27,11 @@ sinks:
     schema:
       - name: SPS30_SOURCE$sensor_id
         type: UINT32
+      - name: SPS30_SOURCE$p0
+        type: FLOAT64
       - name: SPS30_SOURCE$p1
         type: FLOAT64
-      - name: SPS30_SOURCE$p2
-        type: FLOAT64
-      - name: p2p1_ratio
+      - name: p0p1_ratio
         type: FLOAT64
       - name: SPS30_SOURCE$datagenTimestamp
         type: UINT64
