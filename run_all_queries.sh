@@ -51,7 +51,29 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# A bare `source .env` overwrites anything the caller exported, and the caller
+# then has no way to override a setting for one suite. run.sh guards
+# SLEEP_SECONDS this way already; RESTART_WORKER_BETWEEN_QUERIES needed the same
+# guard here, and did not have it. The symptom was silent and expensive:
+#
+#   RESTART_WORKER_BETWEEN_QUERIES=true ./run_all_queries.sh ...
+#
+# exported true, this line replaced it with .env's false, and run.sh then saw a
+# non-empty "caller override" of false -- indistinguishable from the caller
+# genuinely asking for false. The suite ran without restarting the workers,
+# which is the exact defect the flag exists to prevent.
+#
+# Anything a caller may legitimately want to set per-suite belongs in this list.
+_ENV_OVERRIDES=(RESTART_WORKER_BETWEEN_QUERIES)
+for _v in "${_ENV_OVERRIDES[@]}"; do
+    eval "_saved_$_v=\${$_v:-}"
+done
 source .env
+for _v in "${_ENV_OVERRIDES[@]}"; do
+    eval "_s=\$_saved_$_v"
+    [ -n "$_s" ] && export "$_v=$_s"
+done
+unset _v _s
 
 DATAGEN_CONFIG_YAML="$SCRIPT_DIR/k8s/NebulaDatagenConfig.yaml"
 
