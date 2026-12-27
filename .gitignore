@@ -16,3 +16,8 @@ benchmark_results*/
 benchmark_timeline/
 plots/
 .claude/
+# run.sh writes these to the repo root when RUN_DIR is unset (copies live in each run dir)
+/config_snapshot/
+/run_metadata/
+/tmp_*.log
+/suite_*.log
