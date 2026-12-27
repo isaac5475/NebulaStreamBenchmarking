@@ -1,3 +1,28 @@
+## Bachelor thesis artifacts
+
+This repository is the NebulaStream side of the thesis comparing Apache Flink and NebulaStream under
+bursty load. The Flink side is [luftdaten-flink](https://github.com/isaac5475/luftdaten-flink).
+
+**Code.** Each thesis setup ran from its own branch. Each run records its commit in
+`run_metadata/*.json`:
+
+| setup | branch | commits |
+|---|---|---|
+| NES-Single (one worker, fed from Kafka through `bridge/`) | `k8s` | Q1, Q5 `02744dc`; Q2 `c0f8f75`; Q3 `fadb0ce`; Q4 `11212b2` |
+| NES-Single fresh-worker supplement (Q3/Q5 memory only) | `k8s_multiquery` | `a2e6cb5` |
+| NES-Dist (three workers over TCP, no Kafka) | `k8s_distributed` (this branch) | `9fd26cf` |
+
+**Results.** `benchmark_results/` is not in git. The thesis runs (`NES-Single`,
+`NES-Single_fresh-worker_Q3-Q5`, `NES-Dist`, and `THESIS_RUNS.md`, which lists what each run is and the
+caveats for citing it) are attached to the
+[`thesis` release](https://github.com/isaac5475/NebulaStreamBenchmarking/releases/tag/thesis) as
+`NebulaStreamBenchmarking_benchmark_results_thesis.tar.gz`, with `SHA256SUMS`. Unpack the archive in
+the repository root; each run directory has its own `MANIFEST.sha256`.
+
+**AI assistance.** `ai_logs/` holds the Claude Code session transcripts for this work; see
+`ai_logs/README.md`. They are the same sessions as in luftdaten-flink: every session was started from
+that repository and worked on both.
+
 ## Kubernetes deployment (NebulaStream)
 
 As an alternative to the Docker Compose stack, NebulaStream components can be run
