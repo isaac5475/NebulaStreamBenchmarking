@@ -58,11 +58,7 @@ from benchmark_analysis import (
     find_kafka_lag_csv,
     load_input_curve,
     rate_series,
-    GRID,
-    INK_PRIMARY,
-    INK_SECONDARY,
     SERIES_COLORS,
-    apply_plot_style,
     find_latency_log,
     find_resources_csv,
     load_run_metadata,
@@ -73,6 +69,9 @@ from benchmark_analysis import (
 )
 
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import thesis_figstyle as fs  # noqa: E402
 
 # A Deployment pod is "<deployment>-<replicaset-hash>-<suffix>", so the
 # per-instance deployments produce e.g. nebula-worker-2-54bfff54f9-95qdh. The
@@ -164,12 +163,12 @@ def series_style(label):
     """
     if label.startswith("worker-"):
         idx = int(label.split("-")[1]) - 1
-        return (SERIES_COLORS[idx % len(SERIES_COLORS)], "-", 3.4 - 0.9 * idx,
+        return (SERIES_COLORS[idx % len(SERIES_COLORS)], "-", max(2.2 - 0.6 * idx, 0.8),
                 3 + idx, WORKER_MARKERS[idx % len(WORKER_MARKERS)])
     if label == "bridge":
         # Apparatus, not the system under test: dashed and behind the workers.
-        return INK_SECONDARY, "--", 1.6, 2, "P"
-    return INK_SECONDARY, "-", 2.0, 10, CLI_MARKER
+        return fs.INK_MUTED, "--", fs.LW_SECONDARY, 2, "P"
+    return fs.INK_MUTED, "-", fs.LW_DATA, 10, CLI_MARKER
 
 
 def marker_every(points, position, total):
@@ -252,7 +251,11 @@ def bucket_latency(trace, bucket_seconds, t0_ms):
     buckets = np.floor(seconds / bucket_seconds).astype(np.int64)
     frame = pd.DataFrame({"bucket": buckets, "lat": trace.latency_ms})
     grouped = frame.groupby("bucket")["lat"]
-    out = grouped.agg(mean="mean", p95=lambda s: s.quantile(0.95)).reset_index()
+    out = grouped.agg(mean="mean", p95=lambda s: s.quantile(0.95))
+    # Empty buckets stay in as NaN, as in the Flink timeline: they are where no
+    # record reached the sink, and the line must break there, not bridge it.
+    out = out.reindex(range(int(out.index.min()), int(out.index.max()) + 1)).reset_index()
+    out = out.rename(columns={"index": "bucket"})
     out["t"] = out["bucket"] * bucket_seconds
     return out
 
@@ -266,24 +269,25 @@ def draw_resource_panel(ax, res, column, title, ylabel, xlabel=None):
     """
     if res.empty:
         ax.text(0.5, 0.5, "no resource samples in this run", transform=ax.transAxes,
-                ha="center", color=INK_SECONDARY, fontsize=10)
-        apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
+                ha="center", color=fs.INK_MUTED, fontsize=fs.BASE_PT)
+        fs.style_axis(ax, ylabel, title)
         return [], []
     handles, labels = [], []
     groups = sorted(res.groupby("series"), key=lambda kv: sort_key(kv[0]))
     for position, (label, frame) in enumerate(groups):
         colour, style, width, z, marker = series_style(label)
         frame = frame.sort_values("ts")
-        line, = ax.plot(frame["secs"], frame[column], color=colour, linestyle=style,
+        x, y = fs.break_gaps(frame["secs"], frame[column])
+        line, = ax.plot(x, y, color=colour, linestyle=style,
                         linewidth=width, label=label, zorder=z,
                         alpha=1.0 if style == "-" else 0.85,
-                        marker=marker, markersize=6.0,
+                        marker=marker, markersize=3.5,
                         markevery=marker_every(len(frame), position, len(groups)),
-                        markeredgecolor="#ffffff", markeredgewidth=0.9,
+                        markeredgecolor="#ffffff", markeredgewidth=0.5,
                         markerfacecolor=colour)
         handles.append(line)
         labels.append(label)
-    apply_plot_style(ax, title=title, ylabel=ylabel, xlabel=xlabel)
+    fs.style_axis(ax, ylabel, title)
     return handles, labels
 
 
@@ -295,8 +299,10 @@ def main():
     parser.add_argument("--bucket-seconds", type=int, default=5,
                         help="latency bucket width in seconds (default: 5, matching the infra poll cadence)")
     parser.add_argument("--title", default=None,
-                        help="figure title (default: the run directory name)")
+                        help="figure title (default: none -- thesis figures carry their "
+                        "title in the LaTeX caption)")
     args = parser.parse_args()
+    fs.apply()
 
     run_dir = Path(args.run_dir)
     latency_path = find_latency_log(run_dir)
@@ -349,89 +355,97 @@ def main():
     lag = load_kafka_lag(lag_csv) if lag_csv else pd.DataFrame()
     has_kafka = bool(offered) or not lag.empty
 
-    panels = 5 if has_kafka else 3
-    fig, axes = plt.subplots(panels, 1, figsize=(13, 3.1 * panels), sharex=True)
-    fig.patch.set_facecolor("#ffffff")
+    # Same panel order as the Flink timeline: load at the top, then what the
+    # system did with it, then the latency it produced at the bottom.
+    names = (["input", "backlog"] if has_kafka else []) + ["cpu", "memory", "latency"]
+    fig, axes = fs.timeline_figure(len(names), latency_last=True)
+    ax_by = dict(zip(names, axes))
+    x_label = fs.X_LABEL if anchor else fs.X_LABEL_FALLBACK
 
     coverage = trace.span_seconds
     coverage_pct = (100.0 * coverage / window) if window else float("nan")
 
     # --- Kafka panels, only with a broker in the path -----------------------
     if has_kafka:
-        ax = axes[0]
+        ax = ax_by["input"]
         if offered:
-            ax.plot([(t * 1000.0 - t0_ms) / 1000.0 for t, _ in offered],
-                    [r for _, r in offered], color=SERIES_COLORS[0], linewidth=2,
-                    label="produced into Kafka (10s window)")
+            x, y = fs.break_gaps([(t * 1000.0 - t0_ms) / 1000.0 for t, _ in offered],
+                                 [r for _, r in offered])
+            ax.plot(x, y, color=fs.C_OFFERED, linewidth=fs.LW_DATA,
+                    label="produced into Kafka (10s mean)")
             dg = metadata.get("datagen") or {}
             if dg.get("data_rate_per_period") and dg.get("period_ms"):
                 design = dg["data_rate_per_period"] / (dg["period_ms"] / 1000.0)
-                ax.axhline(design, color=INK_SECONDARY, linestyle="--", linewidth=1.2,
+                ax.axhline(design, color=fs.C_REFERENCE, linestyle="--",
+                           linewidth=fs.LW_REFERENCE,
                            label=f"configured mean {design:,.0f} rec/s")
             ax.set_ylim(bottom=0)
-            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
-        apply_plot_style(ax, title="Offered load (from Kafka log_end_offset)",
-                         ylabel="Records / s")
+            fs.compact_numbers(ax)
+        fs.style_axis(ax, fs.Y_RATE, fs.OFFERED_TITLE)
+        fs.legend_top(ax, ncol=2)
 
-        ax = axes[2]
+        ax = ax_by["backlog"]
         if not lag.empty:
             full = lag["partitions"].max()
             complete = lag[lag["partitions"] == full]
             partial = lag[lag["partitions"] < full]
-            ax.plot((complete["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
-                    complete["lag"], color=SERIES_COLORS[2], linewidth=2,
+            x, y = fs.break_gaps((complete["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
+                                 complete["lag"])
+            ax.plot(x, y, color=fs.C_BACKLOG, linewidth=fs.LW_DATA,
                     label=f"total lag ({full} partitions)")
             if not partial.empty:
                 ax.scatter((partial["ts"].astype("int64") / 1e6 - t0_ms) / 1000.0,
-                           partial["lag"], s=12, color=GRID,
+                           partial["lag"], s=6, color=fs.GRID,
                            label="partial sample (some partitions timed out)")
-            ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
-        apply_plot_style(ax, title="Kafka consumer lag", ylabel="Messages behind")
+            ax.set_ylim(bottom=0)
+            fs.compact_numbers(ax)
+        fs.style_axis(ax, fs.Y_RECORDS, "Backlog — Kafka consumer lag")
+        fs.legend_top(ax, ncol=2)
 
-    # --- latency ------------------------------------------------------------
-    ax = axes[1 if has_kafka else 0]
-    ax.plot(lat["t"], lat["mean"], color=SERIES_COLORS[0], linewidth=2, label="mean")
-    ax.plot(lat["t"], lat["p95"], color=SERIES_COLORS[1], linewidth=2, label="p95")
-    apply_plot_style(ax, title=f"End-to-end latency — {short_label(run_dir.name)}",
-                     ylabel="Latency (ms, log scale)")
-    ax.set_yscale("log")
-    ax.legend(frameon=False, fontsize=9, labelcolor=INK_SECONDARY)
-
-    # --- Panels 2 and 3: CPU then memory, per pod ---------------------------
+    # --- CPU then memory, per pod ---------------------------------------------
     # Separate panels rather than a second y-axis, since millicores and MiB do
     # not share a scale.
-    cpu_ax, mem_ax = (axes[3], axes[4]) if has_kafka else (axes[1], axes[2])
     handles, labels = draw_resource_panel(
-        cpu_ax, res, "cpu_m",
-        "CPU per pod (system under test only; one marker shape per pod, line width descends with worker number)",
-        "CPU (millicores)")
+        ax_by["cpu"], res, "cpu_m",
+        "CPU per pod (system under test only)", fs.Y_CPU)
     draw_resource_panel(
-        mem_ax, res, "mem_mi",
-        "Memory per pod (system under test only)",
-        "Memory (MiB)", xlabel="Seconds since first sink record")
+        ax_by["memory"], res, "mem_mi",
+        "Memory per pod (system under test only)", fs.Y_MEM)
+    # Both resource panels carry the same series, so one legend serves them,
+    # placed in the CPU panel's headroom rather than on the data.
+    if handles:
+        cpu_ax = ax_by["cpu"]
+        cpu_ax.set_ylim(bottom=0)
+        fs.legend_top(cpu_ax, ncol=4, handles=handles, labels=labels)
+
+    # --- latency ------------------------------------------------------------
+    ax = ax_by["latency"]
+    ax.plot(lat["t"], lat["mean"], color=fs.C_MEAN, linewidth=fs.LW_DATA,
+            label=f"mean ({args.bucket_seconds}s buckets)")
+    ax.plot(lat["t"], lat["p95"], color=fs.C_P95, linewidth=fs.LW_DATA, linestyle="--",
+            label=f"p95 ({args.bucket_seconds}s buckets)")
+    lat_title = "End-to-end latency (gaps: no records arrived)"
+    if window:
+        lat_title = (f"End-to-end latency — sink output covers {coverage:.0f}s "
+                     f"of the {window:.0f}s window ({coverage_pct:.0f}%)")
+    fs.style_axis(ax, fs.Y_LATENCY, lat_title)
+    ax.set_yscale("log")
+    fs.legend_top(ax, ncol=2)
 
     if window:
         for ax in axes:
             ax.set_xlim(0, window)
-            ax.axvspan(coverage, window, color=GRID, alpha=0.35, lw=0)
-        axes[1 if has_kafka else 0].annotate(
-            f"sink output covers {coverage:.0f}s of the {window:.0f}s window ({coverage_pct:.0f}%)",
-            xy=(0.99, 0.94), xycoords="axes fraction", ha="right", va="top",
-            fontsize=9, color=INK_PRIMARY,
-        )
+            ax.axvspan(coverage, window, color=fs.GRID, alpha=0.35, lw=0)
+    axes[-1].set_xlabel(x_label, color=fs.INK_MUTED, fontsize=fs.BASE_PT)
 
-    fig.suptitle(f"{args.title or run_dir.name} — {trace.count:,} sink tuples", x=0.005,
-                 ha="left", fontsize=13, color=INK_PRIMARY)
-    if handles:
-        fig.legend(handles, labels, loc="lower center", ncol=min(len(labels), 7),
-                   frameon=False, fontsize=9, labelcolor=INK_SECONDARY,
-                   bbox_to_anchor=(0.5, 0.0))
-        fig.tight_layout(rect=(0, 0.035, 1, 0.98))
-    else:
+    if args.title:
+        fig.suptitle(args.title, x=0.005, ha="left", fontsize=fs.BASE_PT, color=fs.INK)
         fig.tight_layout(rect=(0, 0, 1, 0.98))
+    else:
+        fig.tight_layout(h_pad=0.6)
     os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
-    fig.savefig(args.output, dpi=150, facecolor="#ffffff")
-    print(f"wrote {args.output}")
+    fs.save(fig, args.output)
+    print(f"wrote {args.output}  ({trace.count:,} sink tuples)")
 
 
 if __name__ == "__main__":
